@@ -1,11 +1,14 @@
 """Kernel selection in ``LinearConfig`` (pure dispatch logic, no communication)."""
 
+import inspect
+
 import pytest
 import torch
 
 import jigsaw.modules.linear._distributed_matmul as dist_mm
 import jigsaw.modules.linear._distributed_matmul_batchedp2p as dist_mm_batchedp2p
 import jigsaw.modules.linear._distributed_matmul_p2p as dist_mm_p2p
+from jigsaw.modules.linear import _config as linear_config
 from jigsaw.modules.linear._config import LinearConfig
 
 CPU, CUDA = torch.device("cpu"), torch.device("cuda")
@@ -59,6 +62,19 @@ class TestMatmulKernelSelection:
         cfg = _config(size, device=CUDA, comm=comm)
         assert cfg.comm == comm
         _assert_kernels_from(cfg, module, way)
+
+    @pytest.mark.parametrize("comm", ["mpi", "mpi4dl"])
+    @pytest.mark.parametrize("size", WAYS)
+    def test_mpi_transports_wrap_the_p2p_kernels(self, monkeypatch, comm, size):
+        pytest.importorskip("mpi4dl")
+        groups = []
+        monkeypatch.setattr(linear_config, "get_mpi_comm", groups.append)
+        cfg = _config(size, comm=comm)
+        assert cfg.comm == comm and len(groups) == 1
+        for kernel, isend_kernel in zip(
+            cfg.mm_kernels, _config(size, comm="isend").mm_kernels, strict=True
+        ):
+            assert inspect.unwrap(kernel) is inspect.unwrap(isend_kernel)
 
     @pytest.mark.parametrize("dev", [CPU, CUDA], ids=["cpu", "cuda"])
     @pytest.mark.parametrize(

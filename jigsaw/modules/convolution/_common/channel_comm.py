@@ -5,12 +5,12 @@ from collections.abc import Callable
 import torch
 import torch.distributed as dist
 
-from jigsaw._core.comm import CommOp, resolve_comm_op, select_comm_1d
+from jigsaw._core.comm import MPI_TRANSPORTS, CommOp, resolve_comm_op, select_comm_1d
 
 # Valid ``channel_comm`` names besides ``"auto"``, in preference order.
 CHANNEL_COMMS: tuple[str, ...] = (
     "all_gather",
-    *(op.value for op in CommOp if op is not CommOp.AUTO),
+    *(op.value for op in CommOp if op is not CommOp.AUTO and op not in MPI_TRANSPORTS),
 )
 
 # A convolution primitive: ``fn(x, w[, b], stride=, padding=, dilation=) -> y``.
@@ -46,8 +46,8 @@ def resolve_channel_comm(channel_comm: CommOp | str, device: torch.device) -> st
     Raises
     ------
     ValueError
-        If ``channel_comm`` is not a valid strategy, or ``"all_to_all"`` is
-        requested off CUDA.
+        If ``channel_comm`` is not a valid strategy or an MPI transport, or
+        ``"all_to_all"`` is requested off CUDA.
     """
     if channel_comm == "all_gather":
         return "all_gather"

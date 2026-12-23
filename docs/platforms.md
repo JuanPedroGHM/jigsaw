@@ -20,6 +20,10 @@
   all-to-all on CUDA and `batch_isend_irecv` on CPU; `"all_to_all"` (CUDA only),
   `"isend"` and `"batch_isend_irecv"` select one explicitly. The convolutions also
   accept `"all_gather"`.
+- **MPI transports:** `LinearConfig` and `RollConfig` also accept `"mpi"` (mpi4py) and
+  `"mpi4dl"` (mpi4dl). Both packages are optional. The processes must be started by an
+  MPI launcher whose ranks equal those of `torch.distributed`, messages are limited to
+  2 GiB, and `"mpi"` on CUDA tensors needs a CUDA-aware MPI.
 
 ## Tested configurations
 

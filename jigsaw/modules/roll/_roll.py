@@ -5,6 +5,9 @@ from typing import Any, cast
 import torch
 import torch.distributed as dist
 
+from jigsaw._core.comm import MPI_TRANSPORTS
+from jigsaw._core.mpi import get_mpi_comm
+
 from ._config import RollConfig
 from ._functional import _Roll
 
@@ -69,7 +72,9 @@ class DistributedRoll(torch.nn.Module):
     dtype : torch.dtype
         Data type of the input.
     config : RollConfig, optional
-        Kernel selection. Defaults to a configuration built from ``device``.
+        Kernel selection. Defaults to a configuration built from ``device``. With
+        the ``"mpi"`` and ``"mpi4dl"`` transports, creating or resharding the module
+        is collective over each of ``spatial_groups``.
 
     Raises
     ------
@@ -106,6 +111,13 @@ class DistributedRoll(torch.nn.Module):
         self.spatial_groups = tuple(spatial_groups)
         self.dtype = dtype
         self.config = RollConfig(device) if config is None else config
+        self._create_mpi_comms()
+
+    def _create_mpi_comms(self) -> None:
+        """Create the communicators of an MPI transport outside the forward pass."""
+        if self.config.comm in MPI_TRANSPORTS:
+            for group in self.spatial_groups:
+                get_mpi_comm(group)
 
     def get_parameter_count(self) -> int:
         """Return the global number of parameters of this layer.
@@ -210,6 +222,7 @@ class DistributedRoll(torch.nn.Module):
             raise ValueError("mismatched lengths")
         self.distributed_dims = tuple(distributed_dims)
         self.spatial_groups = tuple(spatial_groups)
+        self._create_mpi_comms()
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """Roll the local shard and exchange the halos.

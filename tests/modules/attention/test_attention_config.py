@@ -67,6 +67,12 @@ class TestCommSelection:
         with pytest.raises(ValueError, match="needs CUDA"):
             RingAttentionConfig(device=CPU, **{arg: "all_to_all"})
 
+    @pytest.mark.parametrize("arg", ["comm", "outer_comm"])
+    @pytest.mark.parametrize("value", ["mpi", "mpi4dl"])
+    def test_mpi_transports_are_rejected(self, arg, value):
+        with pytest.raises(ValueError, match="only supported by the linear and roll"):
+            RingAttentionConfig(device=CPU, **{arg: value})
+
 
 class TestCoreSelection:
     def test_math_backend_on_any_device(self):

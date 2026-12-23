@@ -54,6 +54,12 @@ class TestResolveChannelComm:
         with pytest.raises(ValueError, match="needs CUDA"):
             resolve_channel_comm("all_to_all", torch.device("cpu"))
 
+    @pytest.mark.parametrize("name", ["mpi", "mpi4dl"])
+    def test_mpi_transports_raise(self, name: str) -> None:
+        """The channel exchanges do not implement the MPI transports."""
+        with pytest.raises(ValueError, match="only supported by the linear and roll"):
+            resolve_channel_comm(name, torch.device("cpu"))
+
     @pytest.mark.parametrize("bad", ["alltoall", "all-gather", "", "p2p", "ring"])
     def test_unknown_name_raises(self, bad: str) -> None:
         """Anything that is neither ``"auto"`` nor a known name fails fast."""

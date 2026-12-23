@@ -9,6 +9,7 @@ from jigsaw.gather import (
     gather_1d_results_list,
     gather_results,
 )
+from tests.mpi_transport import MPI_COMMS, require_transport
 from tests.parity import (
     ShardSpec,
     all_ranks_ok,
@@ -253,13 +254,14 @@ class TestParameterCount:
 
 class TestComm:
     @pytest.mark.dist(4)
-    @pytest.mark.parametrize("comm", ["all_to_all", "isend", "batch_isend_irecv"])
+    @pytest.mark.parametrize(
+        "comm", ["all_to_all", "isend", "batch_isend_irecv", *MPI_COMMS]
+    )
     def test_every_comm_matches_torch(
         self, device: torch.device, process_mesh_dict_2x2: dict, comm: str
     ) -> None:
         """Forward and backward parity of each strategy; resharding keeps it."""
-        if comm == "all_to_all" and device.type != "cuda":
-            pytest.skip("all_to_all needs CUDA")
+        require_transport(comm, device)
         mesh = process_mesh_dict_2x2
         model_group = mesh["model"]
         local_rank = dist.get_rank(group=model_group)
@@ -321,3 +323,58 @@ class TestComm:
 
         linlayer.reshard_parameters(mesh, mesh)
         assert all_ranks_ok(linlayer.config.comm == comm, device, model_group)
+
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+    @pytest.mark.parametrize(
+        "comms", [("mpi", "mpi"), ("mpi4dl", "mpi4dl"), ("mpi", "mpi4dl")]
+    )
+    @pytest.mark.parametrize(
+        "mesh_name",
+        [
+            pytest.param("process_mesh_dict_1x2", marks=pytest.mark.dist(2)),
+            pytest.param("process_mesh_dict_2x2", marks=pytest.mark.dist(4)),
+            pytest.param("process_mesh_dict_4x2", marks=pytest.mark.dist(8)),
+        ],
+    )
+    def test_mpi_transports_match_isend_exactly(
+        self,
+        device: torch.device,
+        request: pytest.FixtureRequest,
+        mesh_name: str,
+        comms: tuple[str, str],
+        dtype: torch.dtype,
+    ) -> None:
+        """Same kernels, other transport, also with one transport per layer."""
+        for comm in comms:
+            require_transport(comm, device)
+        mesh = request.getfixturevalue(mesh_name)
+        rank = mesh["model"].rank()
+
+        def run(comms: tuple[str, str]) -> list[torch.Tensor]:
+            torch.manual_seed(rank)
+            model = torch.nn.Sequential(
+                *(
+                    linear.DistributedLinear(
+                        16,
+                        16,
+                        local_rank=rank,
+                        device=device,
+                        model_group=mesh["model"],
+                        col_group=mesh["col"],
+                        row_group=mesh["row"],
+                        config=linear.LinearConfig(
+                            mesh["model"], device=device, comm=comm
+                        ),
+                        dtype=dtype,
+                    )
+                    for comm in comms
+                )
+            )
+            x = torch.randn(2, 4, 8, device=device, dtype=dtype, requires_grad=True)
+            y = model(x)
+            y.square().sum().backward()
+            return [y.detach(), x.grad, *(p.grad for p in model.parameters())]
+
+        got, expected = run(comms), run(("isend", "isend"))
+        for i, (g, e) in enumerate(zip(got, expected, strict=True)):
+            assert_close(f"tensor {i}", g, e, 0.0, 0.0, device, mesh["model"])

@@ -23,5 +23,5 @@ class RollConfig:
         comm: CommOp | str = CommOp.AUTO,
     ):
         """Initialize the configuration."""
-        self.comm = resolve_comm_op(comm, device)
+        self.comm = resolve_comm_op(comm, device, allow_mpi=True)
         self.comm_halo_1d_fn = select_comm_1d(self.comm)

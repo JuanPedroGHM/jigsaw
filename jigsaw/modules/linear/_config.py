@@ -5,7 +5,8 @@ from collections.abc import Callable
 import torch
 import torch.distributed as dist
 
-from jigsaw._core.comm import CommOp, resolve_comm_op
+from jigsaw._core.comm import MPI_TRANSPORTS, CommOp, resolve_comm_op
+from jigsaw._core.mpi import get_mpi_comm
 from jigsaw._core.vmap import VmapConfig
 
 from . import _distributed_matmul as dist_mm
@@ -17,6 +18,8 @@ _BACKENDS = {
     CommOp.ALL_TO_ALL: dist_mm,
     CommOp.ISEND: dist_mm_p2p,
     CommOp.BATCH_ISEND_IRECV: dist_mm_batchedp2p,
+    CommOp.MPI: dist_mm_p2p,
+    CommOp.MPI4DL: dist_mm_p2p,
 }
 #: Kernel-name suffix of each supported model group size.
 _WAYS = {2: "twoway", 4: "fourway", 8: "eightway"}
@@ -45,7 +48,8 @@ class LinearConfig(VmapConfig):
         Device of the module.
     comm : CommOp or str
         Transport of the kernels. ``"auto"`` picks all-to-all on CUDA and
-        ``batch_isend_irecv`` on CPU.
+        ``batch_isend_irecv`` on CPU. With ``"mpi"`` and ``"mpi4dl"``, creating
+        the configuration is collective over ``model_group``.
     """
 
     def __init__(
@@ -58,9 +62,15 @@ class LinearConfig(VmapConfig):
     ):
         """Initialize the configuration."""
         self.linear_layer = linear_layer
-        self.comm = resolve_comm_op(comm, device)
+        self.comm = resolve_comm_op(comm, device, allow_mpi=True)
         size = 1 if model_group is None else model_group.size()
         self.mm_kernels = _select_mm_kernels(size, self.comm)
+        if model_group is not None and size > 1 and self.comm in MPI_TRANSPORTS:
+            get_mpi_comm(model_group)
+            self.mm_kernels = [
+                dist_mm_p2p.with_transport(kernel, MPI_TRANSPORTS[self.comm])
+                for kernel in self.mm_kernels
+            ]
 
 
 def _select_mm_kernels(model_group_size: int, comm: CommOp) -> list[Callable]:

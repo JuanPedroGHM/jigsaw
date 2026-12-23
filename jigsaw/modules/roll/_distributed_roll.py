@@ -5,6 +5,8 @@ from collections.abc import Callable
 import torch
 import torch.distributed as dist
 
+from jigsaw._core.comm import comm_1d_mpi4dl
+
 
 def exchange_halo_1d(
     x: torch.Tensor,
@@ -45,9 +47,16 @@ def exchange_halo_1d(
     sl[dim] = slice(0, window_size) if window_size > 0 else slice(window_size, None)
     sl_tuple: tuple[slice, ...] = tuple(sl)
 
-    halo_to_send = x[sl_tuple].contiguous()
-    recv = torch.zeros_like(halo_to_send)
     offset = 1 if window_size > 0 else -1
+    halo = x[sl_tuple]
+    if comm_halo_1d_fn is comm_1d_mpi4dl and not halo.is_contiguous():
+        # mpi4dl packs the halo and unpacks into it. It would send and receive a
+        # contiguous one in place, both on the same memory.
+        comm_halo_1d_fn(halo, halo, offset, group=group, async_op=False)
+        return x
+
+    halo_to_send = halo.contiguous()
+    recv = torch.zeros_like(halo_to_send)
     recv, _ = comm_halo_1d_fn(
         halo_to_send,
         recv,

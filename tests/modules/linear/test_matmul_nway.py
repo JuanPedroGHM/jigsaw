@@ -15,15 +15,21 @@ import jigsaw.modules.linear._distributed_matmul as dist_mm
 import jigsaw.modules.linear._distributed_matmul_batchedp2p as dist_mm_batchedp2p
 import jigsaw.modules.linear._distributed_matmul_p2p as dist_mm_p2p
 from jigsaw.gather import gather_results
+from jigsaw.modules.linear import LinearConfig
+from jigsaw.modules.linear._config import _KERNELS
+from tests.mpi_transport import require_transport
 from tests.parity import assert_close
 
 pytestmark = [pytest.mark.dist_required]
 
-# One implementation per ``CommOp``; the all-to-all one needs NCCL.
+# One implementation per ``CommOp``; the all-to-all one needs NCCL, and the MPI ones
+# bind their transport to the kernels of a ``LinearConfig``.
 IMPLS = [
     pytest.param(dist_mm, id="all_to_all"),
     pytest.param(dist_mm_p2p, id="isend"),
     pytest.param(dist_mm_batchedp2p, id="batch_isend_irecv"),
+    "mpi",
+    "mpi4dl",
 ]
 
 # (kernel-name suffix, mesh fixture), each pinned to the rank count it needs.
@@ -68,11 +74,15 @@ SHAPES = {
 }
 
 
-def _impl(device: torch.device, impl):
-    """Return ``impl``, skipping the all-to-all one off CUDA."""
+def _kernel(device: torch.device, impl, op: str, suffix: str, model_group):
+    """Return the ``op`` kernel of ``impl``, skipping if it cannot run on ``device``."""
     if impl is dist_mm and device.type != "cuda":
         pytest.skip("the all-to-all implementation needs NCCL")
-    return impl
+    if isinstance(impl, str):
+        require_transport(impl, device)
+        config = LinearConfig(model_group, device=device, comm=impl)
+        return config.mm_kernels[_KERNELS.index(op)]
+    return getattr(impl, f"{op}_{suffix}")
 
 
 def _randn(shapes, device: torch.device):
@@ -98,7 +108,7 @@ class TestMatmulNway:
         x_all = gather_results(x, process_mesh_dict=mesh)
         w_all = gather_results(w, process_mesh_dict=mesh)
 
-        result = getattr(_impl(device, impl), f"xw_transpose_{suffix}")(
+        result = _kernel(device, impl, "xw_transpose", suffix, mesh["model"])(
             x, w, rank, device, model_group=mesh["model"]
         )
         result = gather_results(result, process_mesh_dict=mesh)
@@ -120,7 +130,7 @@ class TestMatmulNway:
         x_all = gather_results(x, process_mesh_dict=mesh)
         w_all = gather_results(w, process_mesh_dict=mesh)
 
-        result = getattr(_impl(device, impl), f"xw_{suffix}")(
+        result = _kernel(device, impl, "xw", suffix, mesh["model"])(
             x, w, rank, device, model_group=mesh["model"]
         )
         result = gather_results(result, process_mesh_dict=mesh)
@@ -142,7 +152,7 @@ class TestMatmulNway:
         x_all = gather_results(x, process_mesh_dict=mesh)
         w_all = gather_results(w, process_mesh_dict=mesh)
 
-        result = getattr(_impl(device, impl), f"x_transpose_w_{suffix}")(
+        result = _kernel(device, impl, "x_transpose_w", suffix, mesh["model"])(
             x, w, rank, device, model_group=mesh["model"]
         )
         result = gather_results(result, process_mesh_dict=mesh)
@@ -165,9 +175,9 @@ class TestMatmulNway:
         w1_all = gather_results(w1, process_mesh_dict=mesh)
         w2_all = gather_results(w2, process_mesh_dict=mesh)
 
-        result_xw, result_xtw = getattr(_impl(device, impl), f"fused_xw_xtw_{suffix}")(
-            x, w1, w2, rank, device, model_group=mesh["model"]
-        )
+        result_xw, result_xtw = _kernel(
+            device, impl, "fused_xw_xtw", suffix, mesh["model"]
+        )(x, w1, w2, rank, device, model_group=mesh["model"])
         result_xw = gather_results(result_xw, process_mesh_dict=mesh)
         result_xtw = gather_results(result_xtw, process_mesh_dict=mesh)
 

@@ -1,18 +1,106 @@
-"""Distributed matmul kernels using point-to-point communication."""
+"""Distributed matmul kernels using point-to-point communication.
 
-from typing import cast
+The kernels communicate through ``torch.distributed``, or through the transport bound
+to them with :func:`with_transport`.
+"""
+
+import contextvars
+import functools
+from collections.abc import Callable
+from typing import ParamSpec, TypeVar, cast
 
 import torch
 import torch.distributed as dist
 
 from jigsaw._core.autocast import resolve_matmul_dtype
 from jigsaw._core.buffers import get_preallocated_buffer
+from jigsaw._core.mpi import MPIWork, Transport
 
 # mypy: disable-error-code="union-attr"
+
+P = ParamSpec("P")
+R = TypeVar("R")
+
+_transport: contextvars.ContextVar[Transport] = contextvars.ContextVar(
+    "_transport", default=dist
+)
 
 # Every kernel is ``torch.compiler.disable``: dynamo cannot trace ``dist.isend``/
 # ``dist.irecv`` (``ProcessGroup.send`` is an opaque member), so under
 # ``torch.compile`` or compiled autograd the kernels graph-break and run eagerly.
+
+
+def isend(
+    tensor: torch.Tensor, *, group_dst: int, group: dist.ProcessGroup
+) -> dist.Work | MPIWork | None:
+    """Start a send on the transport of the running kernel.
+
+    Parameters
+    ----------
+    tensor : torch.Tensor
+        Tensor to send.
+    group_dst : int
+        Destination rank within ``group``.
+    group : dist.ProcessGroup
+        Process group of the operation.
+
+    Returns
+    -------
+    dist.Work | MPIWork | None
+        Handle to wait on.
+    """
+    return _transport.get().isend(tensor, group_dst=group_dst, group=group)
+
+
+def irecv(
+    tensor: torch.Tensor, *, group_src: int, group: dist.ProcessGroup
+) -> dist.Work | MPIWork | None:
+    """Start a receive on the transport of the running kernel.
+
+    Parameters
+    ----------
+    tensor : torch.Tensor
+        Tensor to receive into.
+    group_src : int
+        Source rank within ``group``.
+    group : dist.ProcessGroup
+        Process group of the operation.
+
+    Returns
+    -------
+    dist.Work | MPIWork | None
+        Handle to wait on.
+    """
+    return _transport.get().irecv(tensor, group_src=group_src, group=group)
+
+
+def with_transport(kernel: Callable[P, R], transport: Transport) -> Callable[P, R]:
+    """Bind ``kernel`` to ``transport``.
+
+    The transport is set within each call, so it also holds in the threads of autograd.
+
+    Parameters
+    ----------
+    kernel : Callable
+        Kernel of this module.
+    transport : Transport
+        Transport of its sends and receives.
+
+    Returns
+    -------
+    Callable
+        Kernel communicating through ``transport``.
+    """
+
+    @functools.wraps(kernel)
+    def _wrapper(*args: P.args, **kwargs: P.kwargs) -> R:
+        token = _transport.set(transport)
+        try:
+            return kernel(*args, **kwargs)
+        finally:
+            _transport.reset(token)
+
+    return _wrapper
 
 
 @torch.compiler.disable
@@ -58,11 +146,11 @@ def fused_xw_xtw_twoway(
     )
     match mod:
         case 0:
-            send = dist.isend(grad_output, group_dst=1, group=model_group)
-            recv = dist.irecv(buffer_x, group_src=1, group=model_group)
+            send = isend(grad_output, group_dst=1, group=model_group)
+            recv = irecv(buffer_x, group_src=1, group=model_group)
         case 1:
-            recv = dist.irecv(buffer_x, group_src=0, group=model_group)
-            send = dist.isend(grad_output, group_dst=0, group=model_group)
+            recv = irecv(buffer_x, group_src=0, group=model_group)
+            send = isend(grad_output, group_dst=0, group=model_group)
 
     match mod:
         case 0:
@@ -128,12 +216,12 @@ def xw_transpose_twoway(
     match mod:
         case 0:
             xw = torch.matmul(xij, w1.mT)
-            send = dist.isend(xw, group_dst=1, group=model_group)
-            recv = dist.irecv(buffer_xw, group_src=1, group=model_group)
+            send = isend(xw, group_dst=1, group=model_group)
+            recv = irecv(buffer_xw, group_src=1, group=model_group)
         case 1:
             xw = torch.matmul(xij, w0.mT)
-            recv = dist.irecv(buffer_xw, group_src=0, group=model_group)
-            send = dist.isend(xw, group_dst=0, group=model_group)
+            recv = irecv(buffer_xw, group_src=0, group=model_group)
+            send = isend(xw, group_dst=0, group=model_group)
 
     match mod:
         case 0:
@@ -184,11 +272,11 @@ def xw_twoway(
 
     match mod:
         case 0:
-            send = dist.isend(xij, group_dst=1, group=model_group)
-            recv = dist.irecv(buffer_x, group_src=1, group=model_group)
+            send = isend(xij, group_dst=1, group=model_group)
+            recv = irecv(buffer_x, group_src=1, group=model_group)
         case 1:
-            recv = dist.irecv(buffer_x, group_src=0, group=model_group)
-            send = dist.isend(xij, group_dst=0, group=model_group)
+            recv = irecv(buffer_x, group_src=0, group=model_group)
+            send = isend(xij, group_dst=0, group=model_group)
 
     match mod:
         case 0:
@@ -239,11 +327,11 @@ def x_transpose_w_twoway(
 
     match mod:
         case 0:
-            send = dist.isend(xij, group_dst=1, group=model_group)
-            recv = dist.irecv(buffer_x, group_src=1, group=model_group)
+            send = isend(xij, group_dst=1, group=model_group)
+            recv = irecv(buffer_x, group_src=1, group=model_group)
         case 1:
-            recv = dist.irecv(buffer_x, group_src=0, group=model_group)
-            send = dist.isend(xij, group_dst=0, group=model_group)
+            recv = irecv(buffer_x, group_src=0, group=model_group)
+            send = isend(xij, group_dst=0, group=model_group)
 
     match mod:
         case 0:
@@ -298,11 +386,11 @@ def xw_transpose_fourway(
                 wij.shape, wij.dtype, local_rank, device
             )
             # x: send to 1; recv from 1
-            send_x = dist.isend(xij, group_dst=1, group=model_group)
-            recv_x = dist.irecv(buffer_x, group_src=1, group=model_group)
+            send_x = isend(xij, group_dst=1, group=model_group)
+            recv_x = irecv(buffer_x, group_src=1, group=model_group)
             # w: send to 2; recv from 1
-            send_w_2 = dist.isend(wij, group_dst=2, group=model_group)
-            recv_w_1 = dist.irecv(w_buffer_1, group_src=1, group=model_group)
+            send_w_2 = isend(wij, group_dst=2, group=model_group)
+            recv_w_1 = irecv(w_buffer_1, group_src=1, group=model_group)
 
         case 1:
             w_buffer_2 = get_preallocated_buffer(
@@ -312,17 +400,17 @@ def xw_transpose_fourway(
                 wij.shape, wij.dtype, local_rank, device
             )
             # x: send to 0; recv from 0
-            recv_x = dist.irecv(buffer_x, group_src=0, group=model_group)
-            send_x = dist.isend(xij, group_dst=0, group=model_group)
+            recv_x = irecv(buffer_x, group_src=0, group=model_group)
+            send_x = isend(xij, group_dst=0, group=model_group)
             # w: send to 0, 2; recv from 2, 3
-            send_w_0 = dist.isend(wij, group_dst=0, group=model_group)
-            recv_w_3 = dist.irecv(w_buffer_3, group_src=3, group=model_group)
-            send_w_2 = dist.isend(wij, group_dst=2, group=model_group)
-            recv_w_2 = dist.irecv(w_buffer_2, group_src=2, group=model_group)
+            send_w_0 = isend(wij, group_dst=0, group=model_group)
+            recv_w_3 = irecv(w_buffer_3, group_src=3, group=model_group)
+            send_w_2 = isend(wij, group_dst=2, group=model_group)
+            recv_w_2 = irecv(w_buffer_2, group_src=2, group=model_group)
         case 2:
             # x: send to 3; recv from 3
-            send_x = dist.isend(xij, group_dst=3, group=model_group)
-            recv_x = dist.irecv(buffer_x, group_src=3, group=model_group)
+            send_x = isend(xij, group_dst=3, group=model_group)
+            recv_x = irecv(buffer_x, group_src=3, group=model_group)
             w_buffer_0 = get_preallocated_buffer(
                 wij.shape, wij.dtype, local_rank, device
             )
@@ -330,20 +418,20 @@ def xw_transpose_fourway(
                 wij.shape, wij.dtype, local_rank, device
             )
             # w: send to 1, 3; recv from 0, 1
-            recv_w_0 = dist.irecv(w_buffer_0, group_src=0, group=model_group)
-            recv_w_1 = dist.irecv(w_buffer_1, group_src=1, group=model_group)
-            send_w_1 = dist.isend(wij, group_dst=1, group=model_group)
-            send_w_3 = dist.isend(wij, group_dst=3, group=model_group)
+            recv_w_0 = irecv(w_buffer_0, group_src=0, group=model_group)
+            recv_w_1 = irecv(w_buffer_1, group_src=1, group=model_group)
+            send_w_1 = isend(wij, group_dst=1, group=model_group)
+            send_w_3 = isend(wij, group_dst=3, group=model_group)
         case 3:
             # x: send to 2; recv from 2
-            recv_x = dist.irecv(buffer_x, group_src=2, group=model_group)
-            send_x = dist.isend(xij, group_dst=2, group=model_group)
+            recv_x = irecv(buffer_x, group_src=2, group=model_group)
+            send_x = isend(xij, group_dst=2, group=model_group)
             w_buffer_2 = get_preallocated_buffer(
                 wij.shape, wij.dtype, local_rank, device
             )
             # w: send to 1; recv from 2
-            send_w_1 = dist.isend(wij, group_dst=1, group=model_group)
-            recv_w_2 = dist.irecv(w_buffer_2, group_src=2, group=model_group)
+            send_w_1 = isend(wij, group_dst=1, group=model_group)
+            recv_w_2 = irecv(w_buffer_2, group_src=2, group=model_group)
 
     match mod:
         case 0:
@@ -423,32 +511,32 @@ def xw_fourway(
     xij = xij.contiguous()
     match mod:
         case 0:
-            send_x = dist.isend(xij, group_dst=1, group=model_group)
-            recv_x = dist.irecv(buffer_x, group_src=1, group=model_group)
+            send_x = isend(xij, group_dst=1, group=model_group)
+            recv_x = irecv(buffer_x, group_src=1, group=model_group)
 
-            send_w = dist.isend(wij, group_dst=2, group=model_group)
-            recv_w = dist.irecv(buffer_w, group_src=2, group=model_group)
+            send_w = isend(wij, group_dst=2, group=model_group)
+            recv_w = irecv(buffer_w, group_src=2, group=model_group)
 
         case 1:
-            recv_x = dist.irecv(buffer_x, group_src=0, group=model_group)
-            send_x = dist.isend(xij, group_dst=0, group=model_group)
+            recv_x = irecv(buffer_x, group_src=0, group=model_group)
+            send_x = isend(xij, group_dst=0, group=model_group)
 
-            send_w = dist.isend(wij, group_dst=3, group=model_group)
-            recv_w = dist.irecv(buffer_w, group_src=3, group=model_group)
+            send_w = isend(wij, group_dst=3, group=model_group)
+            recv_w = irecv(buffer_w, group_src=3, group=model_group)
 
         case 2:
-            send_x = dist.isend(xij, group_dst=3, group=model_group)
-            recv_x = dist.irecv(buffer_x, group_src=3, group=model_group)
+            send_x = isend(xij, group_dst=3, group=model_group)
+            recv_x = irecv(buffer_x, group_src=3, group=model_group)
 
-            recv_w = dist.irecv(buffer_w, group_src=0, group=model_group)
-            send_w = dist.isend(wij, group_dst=0, group=model_group)
+            recv_w = irecv(buffer_w, group_src=0, group=model_group)
+            send_w = isend(wij, group_dst=0, group=model_group)
 
         case 3:
-            recv_x = dist.irecv(buffer_x, group_src=2, group=model_group)
-            send_x = dist.isend(xij, group_dst=2, group=model_group)
+            recv_x = irecv(buffer_x, group_src=2, group=model_group)
+            send_x = isend(xij, group_dst=2, group=model_group)
 
-            recv_w = dist.irecv(buffer_w, group_src=1, group=model_group)
-            send_w = dist.isend(wij, group_dst=1, group=model_group)
+            recv_w = irecv(buffer_w, group_src=1, group=model_group)
+            send_w = isend(wij, group_dst=1, group=model_group)
 
     match mod:
         case 0 | 3:
@@ -520,23 +608,23 @@ def fused_xw_xtw_fourway(
                 grad_output.shape, xdtype, local_rank, device
             )
             # grad: send to 1; recv from 1, 2
-            send_grad_1 = dist.isend(grad_output, group_dst=1, group=model_group)
-            recv_grad_1 = dist.irecv(buffer_grad_1, group_src=1, group=model_group)
-            recv_grad_2 = dist.irecv(buffer_grad_2, group_src=2, group=model_group)
+            send_grad_1 = isend(grad_output, group_dst=1, group=model_group)
+            recv_grad_1 = irecv(buffer_grad_1, group_src=1, group=model_group)
+            recv_grad_2 = irecv(buffer_grad_2, group_src=2, group=model_group)
 
             buffer_w_2 = get_preallocated_buffer(
                 weight.shape, wdtype, local_rank, device
             )
             # w: send to 2; recv from 2
-            send_w_2 = dist.isend(weight, group_dst=2, group=model_group)
-            recv_w_2 = dist.irecv(buffer_w_2, group_src=2, group=model_group)
+            send_w_2 = isend(weight, group_dst=2, group=model_group)
+            recv_w_2 = irecv(buffer_w_2, group_src=2, group=model_group)
 
             buffer_in_2 = get_preallocated_buffer(
                 input.shape, idtype, local_rank, device
             )
             # input: send to 2; recv from 2
-            send_in_2 = dist.isend(input, group_dst=2, group=model_group)
-            recv_in_2 = dist.irecv(buffer_in_2, group_src=2, group=model_group)
+            send_in_2 = isend(input, group_dst=2, group=model_group)
+            recv_in_2 = irecv(buffer_in_2, group_src=2, group=model_group)
         case 1:
             buffer_grad_0 = get_preallocated_buffer(
                 grad_output.shape, xdtype, local_rank, device
@@ -545,25 +633,25 @@ def fused_xw_xtw_fourway(
                 grad_output.shape, xdtype, local_rank, device
             )
             # grad: send to 0, 2, 3; recv from 0, 2
-            recv_grad_0 = dist.irecv(buffer_grad_0, group_src=0, group=model_group)
-            send_grad_0 = dist.isend(grad_output, group_dst=0, group=model_group)
-            recv_grad_2 = dist.irecv(buffer_grad_2, group_src=2, group=model_group)
-            send_grad_2 = dist.isend(grad_output, group_dst=2, group=model_group)
-            send_grad_3 = dist.isend(grad_output, group_dst=3, group=model_group)
+            recv_grad_0 = irecv(buffer_grad_0, group_src=0, group=model_group)
+            send_grad_0 = isend(grad_output, group_dst=0, group=model_group)
+            recv_grad_2 = irecv(buffer_grad_2, group_src=2, group=model_group)
+            send_grad_2 = isend(grad_output, group_dst=2, group=model_group)
+            send_grad_3 = isend(grad_output, group_dst=3, group=model_group)
 
             buffer_w_3 = get_preallocated_buffer(
                 weight.shape, wdtype, local_rank, device
             )
             # w: send to 3; recv from 3
-            send_w_3 = dist.isend(weight, group_dst=3, group=model_group)
-            recv_w_3 = dist.irecv(buffer_w_3, group_src=3, group=model_group)
+            send_w_3 = isend(weight, group_dst=3, group=model_group)
+            recv_w_3 = irecv(buffer_w_3, group_src=3, group=model_group)
 
             buffer_in_3 = get_preallocated_buffer(
                 input.shape, idtype, local_rank, device
             )
             # input: send to 3; recv from 3
-            recv_in_3 = dist.irecv(buffer_in_3, group_src=3, group=model_group)
-            send_in_3 = dist.isend(input, group_dst=3, group=model_group)
+            recv_in_3 = irecv(buffer_in_3, group_src=3, group=model_group)
+            send_in_3 = isend(input, group_dst=3, group=model_group)
         case 2:
             buffer_grad_1 = get_preallocated_buffer(
                 grad_output.shape, xdtype, local_rank, device
@@ -572,25 +660,25 @@ def fused_xw_xtw_fourway(
                 grad_output.shape, xdtype, local_rank, device
             )
             # grad: send to 0, 1, 3; recv from 1, 3
-            send_grad_0 = dist.isend(grad_output, group_dst=0, group=model_group)
-            send_grad_1 = dist.isend(grad_output, group_dst=1, group=model_group)
-            recv_grad_1 = dist.irecv(buffer_grad_1, group_src=1, group=model_group)
-            send_grad_3 = dist.isend(grad_output, group_dst=3, group=model_group)
-            recv_grad_3 = dist.irecv(buffer_grad_3, group_src=3, group=model_group)
+            send_grad_0 = isend(grad_output, group_dst=0, group=model_group)
+            send_grad_1 = isend(grad_output, group_dst=1, group=model_group)
+            recv_grad_1 = irecv(buffer_grad_1, group_src=1, group=model_group)
+            send_grad_3 = isend(grad_output, group_dst=3, group=model_group)
+            recv_grad_3 = irecv(buffer_grad_3, group_src=3, group=model_group)
 
             buffer_w_0 = get_preallocated_buffer(
                 weight.shape, wdtype, local_rank, device
             )
             # w: send to 0; recv from 0
-            recv_w_0 = dist.irecv(buffer_w_0, group_src=0, group=model_group)
-            send_w_0 = dist.isend(weight, group_dst=0, group=model_group)
+            recv_w_0 = irecv(buffer_w_0, group_src=0, group=model_group)
+            send_w_0 = isend(weight, group_dst=0, group=model_group)
 
             buffer_in_0 = get_preallocated_buffer(
                 input.shape, idtype, local_rank, device
             )
             # input: send to 0; recv from 0
-            recv_in_0 = dist.irecv(buffer_in_0, group_src=0, group=model_group)
-            send_in_0 = dist.isend(input, group_dst=0, group=model_group)
+            recv_in_0 = irecv(buffer_in_0, group_src=0, group=model_group)
+            send_in_0 = isend(input, group_dst=0, group=model_group)
 
         case 3:
             buffer_grad_1 = get_preallocated_buffer(
@@ -600,23 +688,23 @@ def fused_xw_xtw_fourway(
                 grad_output.shape, xdtype, local_rank, device
             )
             # grad: send to 2; recv from 1, 2
-            recv_grad_2 = dist.irecv(buffer_grad_2, group_src=2, group=model_group)
-            send_grad_2 = dist.isend(grad_output, group_dst=2, group=model_group)
-            recv_grad_1 = dist.irecv(buffer_grad_1, group_src=1, group=model_group)
+            recv_grad_2 = irecv(buffer_grad_2, group_src=2, group=model_group)
+            send_grad_2 = isend(grad_output, group_dst=2, group=model_group)
+            recv_grad_1 = irecv(buffer_grad_1, group_src=1, group=model_group)
 
             buffer_w_1 = get_preallocated_buffer(
                 weight.shape, wdtype, local_rank, device
             )
             # w: send to 1; recv from 1
-            recv_w_1 = dist.irecv(buffer_w_1, group_src=1, group=model_group)
-            send_w_1 = dist.isend(weight, group_dst=1, group=model_group)
+            recv_w_1 = irecv(buffer_w_1, group_src=1, group=model_group)
+            send_w_1 = isend(weight, group_dst=1, group=model_group)
 
             buffer_in_1 = get_preallocated_buffer(
                 input.shape, idtype, local_rank, device
             )
             # input: send to 1; recv from 1
-            send_in_1 = dist.isend(input, group_dst=1, group=model_group)
-            recv_in_1 = dist.irecv(buffer_in_1, group_src=1, group=model_group)
+            send_in_1 = isend(input, group_dst=1, group=model_group)
+            recv_in_1 = irecv(buffer_in_1, group_src=1, group=model_group)
 
     if dist.get_backend() == "gloo":
         dist.barrier()
@@ -727,65 +815,45 @@ def x_transpose_w_fourway(
         case 0:
             buffer_x_2 = get_preallocated_buffer(xij.shape, xdtype, mod, device)
             # x: send to 1; recv from 2
-            send_x_1 = dist.isend(xij, group_dst=local_rank + 1, group=model_group)
-            recv_x_2 = dist.irecv(
-                buffer_x_2, group_src=local_rank + 2, group=model_group
-            )
+            send_x_1 = isend(xij, group_dst=local_rank + 1, group=model_group)
+            recv_x_2 = irecv(buffer_x_2, group_src=local_rank + 2, group=model_group)
             buffer_w_2 = get_preallocated_buffer(wij.shape, wdtype, mod, device)
             # w: send to 2; recv from 2
-            send_w_2 = dist.isend(wij, group_dst=local_rank + 2, group=model_group)
-            recv_w_2 = dist.irecv(
-                buffer_w_2, group_src=local_rank + 2, group=model_group
-            )
+            send_w_2 = isend(wij, group_dst=local_rank + 2, group=model_group)
+            recv_w_2 = irecv(buffer_w_2, group_src=local_rank + 2, group=model_group)
         case 1:
             buffer_x_0 = get_preallocated_buffer(xij.shape, xdtype, mod, device)
             buffer_x_2 = get_preallocated_buffer(xij.shape, xdtype, mod, device)
             # x: send to 2, 3; recv from 0, 2
-            recv_x_0 = dist.irecv(
-                buffer_x_0, group_src=local_rank - 1, group=model_group
-            )
-            send_x_2 = dist.isend(xij, group_dst=local_rank + 1, group=model_group)
-            send_x_3 = dist.isend(xij, group_dst=local_rank + 2, group=model_group)
-            recv_x_2 = dist.irecv(
-                buffer_x_2, group_src=local_rank + 1, group=model_group
-            )
+            recv_x_0 = irecv(buffer_x_0, group_src=local_rank - 1, group=model_group)
+            send_x_2 = isend(xij, group_dst=local_rank + 1, group=model_group)
+            send_x_3 = isend(xij, group_dst=local_rank + 2, group=model_group)
+            recv_x_2 = irecv(buffer_x_2, group_src=local_rank + 1, group=model_group)
             buffer_w_3 = get_preallocated_buffer(wij.shape, wdtype, local_rank, device)
             # w: send to 3; recv from 3
-            send_w_3 = dist.isend(wij, group_dst=local_rank + 2, group=model_group)
-            recv_w_3 = dist.irecv(
-                buffer_w_3, group_src=local_rank + 2, group=model_group
-            )
+            send_w_3 = isend(wij, group_dst=local_rank + 2, group=model_group)
+            recv_w_3 = irecv(buffer_w_3, group_src=local_rank + 2, group=model_group)
         case 2:
             buffer_x_1 = get_preallocated_buffer(xij.shape, xdtype, mod, device)
             buffer_x_3 = get_preallocated_buffer(xij.shape, xdtype, mod, device)
             # x: send to 0, 1; recv from 1, 3
-            recv_x_1 = dist.irecv(
-                buffer_x_1, group_src=local_rank - 1, group=model_group
-            )
-            send_x_0 = dist.isend(xij, group_dst=local_rank - 2, group=model_group)
-            recv_x_3 = dist.irecv(
-                buffer_x_3, group_src=local_rank + 1, group=model_group
-            )
-            send_x_1 = dist.isend(xij, group_dst=local_rank - 1, group=model_group)
+            recv_x_1 = irecv(buffer_x_1, group_src=local_rank - 1, group=model_group)
+            send_x_0 = isend(xij, group_dst=local_rank - 2, group=model_group)
+            recv_x_3 = irecv(buffer_x_3, group_src=local_rank + 1, group=model_group)
+            send_x_1 = isend(xij, group_dst=local_rank - 1, group=model_group)
             buffer_w_0 = get_preallocated_buffer(wij.shape, wdtype, mod, device)
             # w: send to 0; recv from 0
-            recv_w_0 = dist.irecv(
-                buffer_w_0, group_src=local_rank - 2, group=model_group
-            )
-            send_w_0 = dist.isend(wij, group_dst=local_rank - 2, group=model_group)
+            recv_w_0 = irecv(buffer_w_0, group_src=local_rank - 2, group=model_group)
+            send_w_0 = isend(wij, group_dst=local_rank - 2, group=model_group)
         case 3:
             buffer_x_1 = get_preallocated_buffer(xij.shape, xdtype, mod, device)
             # x: send to 2; recv from 1
-            recv_x_1 = dist.irecv(
-                buffer_x_1, group_src=local_rank - 2, group=model_group
-            )
-            send_x_2 = dist.isend(xij, group_dst=local_rank - 1, group=model_group)
+            recv_x_1 = irecv(buffer_x_1, group_src=local_rank - 2, group=model_group)
+            send_x_2 = isend(xij, group_dst=local_rank - 1, group=model_group)
             buffer_w_1 = get_preallocated_buffer(wij.shape, wdtype, mod, device)
             # w: send to 1; recv from 1
-            recv_w_1 = dist.irecv(
-                buffer_w_1, group_src=local_rank - 2, group=model_group
-            )
-            send_w_1 = dist.isend(wij, group_dst=local_rank - 2, group=model_group)
+            recv_w_1 = irecv(buffer_w_1, group_src=local_rank - 2, group=model_group)
+            send_w_1 = isend(wij, group_dst=local_rank - 2, group=model_group)
 
     match mod:
         case 0:
@@ -865,137 +933,137 @@ def xw_transpose_eightway(
         case 0:
             buffer_x_1 = get_preallocated_buffer(xij.shape, xdtype, local_rank, device)
             # x: send to 1; recv from 1
-            send_x_1 = dist.isend(xij, group_dst=1, group=model_group)
-            recv_x_1 = dist.irecv(buffer_x_1, group_src=1, group=model_group)
+            send_x_1 = isend(xij, group_dst=1, group=model_group)
+            recv_x_1 = irecv(buffer_x_1, group_src=1, group=model_group)
             buffer_w_1 = get_preallocated_buffer(wij.shape, wdtype, local_rank, device)
             buffer_w_2 = get_preallocated_buffer(wij.shape, wdtype, local_rank, device)
             buffer_w_3 = get_preallocated_buffer(wij.shape, wdtype, local_rank, device)
             # w: send to 2, 4, 6; recv from 1, 2, 3
-            send_w_2 = dist.isend(wij, group_dst=2, group=model_group)
-            send_w_4 = dist.isend(wij, group_dst=4, group=model_group)
-            send_w_6 = dist.isend(wij, group_dst=6, group=model_group)
-            recv_w_1 = dist.irecv(buffer_w_1, group_src=1, group=model_group)
-            recv_w_2 = dist.irecv(buffer_w_2, group_src=2, group=model_group)
-            recv_w_3 = dist.irecv(buffer_w_3, group_src=3, group=model_group)
+            send_w_2 = isend(wij, group_dst=2, group=model_group)
+            send_w_4 = isend(wij, group_dst=4, group=model_group)
+            send_w_6 = isend(wij, group_dst=6, group=model_group)
+            recv_w_1 = irecv(buffer_w_1, group_src=1, group=model_group)
+            recv_w_2 = irecv(buffer_w_2, group_src=2, group=model_group)
+            recv_w_3 = irecv(buffer_w_3, group_src=3, group=model_group)
 
         case 1:
             buffer_x_0 = get_preallocated_buffer(xij.shape, xdtype, local_rank, device)
             # x: send to 0; recv from 0
-            recv_x_0 = dist.irecv(buffer_x_0, group_src=0, group=model_group)
-            send_x_0 = dist.isend(xij, group_dst=0, group=model_group)
+            recv_x_0 = irecv(buffer_x_0, group_src=0, group=model_group)
+            send_x_0 = isend(xij, group_dst=0, group=model_group)
             buffer_w_4 = get_preallocated_buffer(wij.shape, wdtype, local_rank, device)
             buffer_w_5 = get_preallocated_buffer(wij.shape, wdtype, local_rank, device)
             buffer_w_6 = get_preallocated_buffer(wij.shape, wdtype, local_rank, device)
             buffer_w_7 = get_preallocated_buffer(wij.shape, wdtype, local_rank, device)
             # w: send to 0, 2, 4, 6; recv from 4, 5, 6, 7
-            send_w_0 = dist.isend(wij, group_dst=0, group=model_group)
-            send_w_2 = dist.isend(wij, group_dst=2, group=model_group)
-            send_w_4 = dist.isend(wij, group_dst=4, group=model_group)
-            send_w_6 = dist.isend(wij, group_dst=6, group=model_group)
-            recv_w_4 = dist.irecv(buffer_w_4, group_src=4, group=model_group)
-            recv_w_5 = dist.irecv(buffer_w_5, group_src=5, group=model_group)
-            recv_w_6 = dist.irecv(buffer_w_6, group_src=6, group=model_group)
-            recv_w_7 = dist.irecv(buffer_w_7, group_src=7, group=model_group)
+            send_w_0 = isend(wij, group_dst=0, group=model_group)
+            send_w_2 = isend(wij, group_dst=2, group=model_group)
+            send_w_4 = isend(wij, group_dst=4, group=model_group)
+            send_w_6 = isend(wij, group_dst=6, group=model_group)
+            recv_w_4 = irecv(buffer_w_4, group_src=4, group=model_group)
+            recv_w_5 = irecv(buffer_w_5, group_src=5, group=model_group)
+            recv_w_6 = irecv(buffer_w_6, group_src=6, group=model_group)
+            recv_w_7 = irecv(buffer_w_7, group_src=7, group=model_group)
         case 2:
             buffer_x_3 = get_preallocated_buffer(xij.shape, xdtype, local_rank, device)
             # x: send to 3; recv from 3
-            send_x_3 = dist.isend(xij, group_dst=3, group=model_group)
-            recv_x_3 = dist.irecv(buffer_x_3, group_src=3, group=model_group)
+            send_x_3 = isend(xij, group_dst=3, group=model_group)
+            recv_x_3 = irecv(buffer_x_3, group_src=3, group=model_group)
             buffer_w_0 = get_preallocated_buffer(wij.shape, wdtype, local_rank, device)
             buffer_w_1 = get_preallocated_buffer(wij.shape, wdtype, local_rank, device)
             buffer_w_3 = get_preallocated_buffer(wij.shape, wdtype, local_rank, device)
             # w: send to 0, 4, 6; recv from 0, 1, 3
-            recv_w_0 = dist.irecv(buffer_w_0, group_src=0, group=model_group)
-            recv_w_1 = dist.irecv(buffer_w_1, group_src=1, group=model_group)
-            send_w_0 = dist.isend(wij, group_dst=0, group=model_group)
-            send_w_4 = dist.isend(wij, group_dst=4, group=model_group)
-            send_w_6 = dist.isend(wij, group_dst=6, group=model_group)
-            recv_w_3 = dist.irecv(buffer_w_3, group_src=3, group=model_group)
+            recv_w_0 = irecv(buffer_w_0, group_src=0, group=model_group)
+            recv_w_1 = irecv(buffer_w_1, group_src=1, group=model_group)
+            send_w_0 = isend(wij, group_dst=0, group=model_group)
+            send_w_4 = isend(wij, group_dst=4, group=model_group)
+            send_w_6 = isend(wij, group_dst=6, group=model_group)
+            recv_w_3 = irecv(buffer_w_3, group_src=3, group=model_group)
         case 3:
             buffer_x_2 = get_preallocated_buffer(xij.shape, xdtype, local_rank, device)
             # x: send to 2; recv from 2
-            recv_x_2 = dist.irecv(buffer_x_2, group_src=2, group=model_group)
-            send_x_2 = dist.isend(xij, group_dst=2, group=model_group)
+            recv_x_2 = irecv(buffer_x_2, group_src=2, group=model_group)
+            send_x_2 = isend(xij, group_dst=2, group=model_group)
             buffer_w_4 = get_preallocated_buffer(wij.shape, wdtype, local_rank, device)
             buffer_w_5 = get_preallocated_buffer(wij.shape, wdtype, local_rank, device)
             buffer_w_6 = get_preallocated_buffer(wij.shape, wdtype, local_rank, device)
             buffer_w_7 = get_preallocated_buffer(wij.shape, wdtype, local_rank, device)
 
             # w: send to 0, 2, 4, 6; recv from 4, 5, 6, 7
-            send_w_0 = dist.isend(wij, group_dst=0, group=model_group)
-            send_w_2 = dist.isend(wij, group_dst=2, group=model_group)
-            send_w_4 = dist.isend(wij, group_dst=4, group=model_group)
-            send_w_6 = dist.isend(wij, group_dst=6, group=model_group)
-            recv_w_4 = dist.irecv(buffer_w_4, group_src=4, group=model_group)
-            recv_w_5 = dist.irecv(buffer_w_5, group_src=5, group=model_group)
-            recv_w_6 = dist.irecv(buffer_w_6, group_src=6, group=model_group)
-            recv_w_7 = dist.irecv(buffer_w_7, group_src=7, group=model_group)
+            send_w_0 = isend(wij, group_dst=0, group=model_group)
+            send_w_2 = isend(wij, group_dst=2, group=model_group)
+            send_w_4 = isend(wij, group_dst=4, group=model_group)
+            send_w_6 = isend(wij, group_dst=6, group=model_group)
+            recv_w_4 = irecv(buffer_w_4, group_src=4, group=model_group)
+            recv_w_5 = irecv(buffer_w_5, group_src=5, group=model_group)
+            recv_w_6 = irecv(buffer_w_6, group_src=6, group=model_group)
+            recv_w_7 = irecv(buffer_w_7, group_src=7, group=model_group)
         case 4:
             buffer_x_5 = get_preallocated_buffer(xij.shape, xdtype, local_rank, device)
             # x: send to 5; recv from 5
-            send_x_5 = dist.isend(xij, group_dst=5, group=model_group)
-            recv_x_5 = dist.irecv(buffer_x_5, group_src=5, group=model_group)
+            send_x_5 = isend(xij, group_dst=5, group=model_group)
+            recv_x_5 = irecv(buffer_x_5, group_src=5, group=model_group)
             buffer_w_0 = get_preallocated_buffer(wij.shape, wdtype, local_rank, device)
             buffer_w_1 = get_preallocated_buffer(wij.shape, wdtype, local_rank, device)
             buffer_w_2 = get_preallocated_buffer(wij.shape, wdtype, local_rank, device)
             buffer_w_3 = get_preallocated_buffer(wij.shape, wdtype, local_rank, device)
             # w: send to 1, 3, 5, 7; recv from 0, 1, 2, 3
-            recv_w_0 = dist.irecv(buffer_w_0, group_src=0, group=model_group)
-            recv_w_1 = dist.irecv(buffer_w_1, group_src=1, group=model_group)
-            recv_w_2 = dist.irecv(buffer_w_2, group_src=2, group=model_group)
-            recv_w_3 = dist.irecv(buffer_w_3, group_src=3, group=model_group)
-            send_w_1 = dist.isend(wij, group_dst=1, group=model_group)
-            send_w_3 = dist.isend(wij, group_dst=3, group=model_group)
-            send_w_5 = dist.isend(wij, group_dst=5, group=model_group)
-            send_w_7 = dist.isend(wij, group_dst=7, group=model_group)
+            recv_w_0 = irecv(buffer_w_0, group_src=0, group=model_group)
+            recv_w_1 = irecv(buffer_w_1, group_src=1, group=model_group)
+            recv_w_2 = irecv(buffer_w_2, group_src=2, group=model_group)
+            recv_w_3 = irecv(buffer_w_3, group_src=3, group=model_group)
+            send_w_1 = isend(wij, group_dst=1, group=model_group)
+            send_w_3 = isend(wij, group_dst=3, group=model_group)
+            send_w_5 = isend(wij, group_dst=5, group=model_group)
+            send_w_7 = isend(wij, group_dst=7, group=model_group)
         case 5:
             buffer_x_4 = get_preallocated_buffer(xij.shape, xdtype, local_rank, device)
             # x: send to 4; recv from 4
-            recv_x_4 = dist.irecv(buffer_x_4, group_src=4, group=model_group)
-            send_x_4 = dist.isend(xij, group_dst=4, group=model_group)
+            recv_x_4 = irecv(buffer_x_4, group_src=4, group=model_group)
+            send_x_4 = isend(xij, group_dst=4, group=model_group)
             buffer_w_4 = get_preallocated_buffer(wij.shape, wdtype, local_rank, device)
             buffer_w_6 = get_preallocated_buffer(wij.shape, wdtype, local_rank, device)
             buffer_w_7 = get_preallocated_buffer(wij.shape, wdtype, local_rank, device)
             # w: send to 1, 3, 7; recv from 4, 6, 7
-            recv_w_4 = dist.irecv(buffer_w_4, group_src=4, group=model_group)
-            send_w_1 = dist.isend(wij, group_dst=1, group=model_group)
-            send_w_3 = dist.isend(wij, group_dst=3, group=model_group)
-            send_w_7 = dist.isend(wij, group_dst=7, group=model_group)
-            recv_w_6 = dist.irecv(buffer_w_6, group_src=6, group=model_group)
-            recv_w_7 = dist.irecv(buffer_w_7, group_src=7, group=model_group)
+            recv_w_4 = irecv(buffer_w_4, group_src=4, group=model_group)
+            send_w_1 = isend(wij, group_dst=1, group=model_group)
+            send_w_3 = isend(wij, group_dst=3, group=model_group)
+            send_w_7 = isend(wij, group_dst=7, group=model_group)
+            recv_w_6 = irecv(buffer_w_6, group_src=6, group=model_group)
+            recv_w_7 = irecv(buffer_w_7, group_src=7, group=model_group)
         case 6:
             buffer_x_7 = get_preallocated_buffer(xij.shape, xdtype, local_rank, device)
             # x: send to 7; recv from 7
-            send_x_7 = dist.isend(xij, group_dst=7, group=model_group)
-            recv_x_7 = dist.irecv(buffer_x_7, group_src=7, group=model_group)
+            send_x_7 = isend(xij, group_dst=7, group=model_group)
+            recv_x_7 = irecv(buffer_x_7, group_src=7, group=model_group)
             buffer_w_0 = get_preallocated_buffer(wij.shape, wdtype, local_rank, device)
             buffer_w_1 = get_preallocated_buffer(wij.shape, wdtype, local_rank, device)
             buffer_w_2 = get_preallocated_buffer(wij.shape, wdtype, local_rank, device)
             buffer_w_3 = get_preallocated_buffer(wij.shape, wdtype, local_rank, device)
             # w: send to 1, 3, 5, 7; recv from 0, 1, 2, 3
-            recv_w_0 = dist.irecv(buffer_w_0, group_src=0, group=model_group)
-            recv_w_1 = dist.irecv(buffer_w_1, group_src=1, group=model_group)
-            recv_w_2 = dist.irecv(buffer_w_2, group_src=2, group=model_group)
-            recv_w_3 = dist.irecv(buffer_w_3, group_src=3, group=model_group)
-            send_w_1 = dist.isend(wij, group_dst=1, group=model_group)
-            send_w_3 = dist.isend(wij, group_dst=3, group=model_group)
-            send_w_5 = dist.isend(wij, group_dst=5, group=model_group)
-            send_w_7 = dist.isend(wij, group_dst=7, group=model_group)
+            recv_w_0 = irecv(buffer_w_0, group_src=0, group=model_group)
+            recv_w_1 = irecv(buffer_w_1, group_src=1, group=model_group)
+            recv_w_2 = irecv(buffer_w_2, group_src=2, group=model_group)
+            recv_w_3 = irecv(buffer_w_3, group_src=3, group=model_group)
+            send_w_1 = isend(wij, group_dst=1, group=model_group)
+            send_w_3 = isend(wij, group_dst=3, group=model_group)
+            send_w_5 = isend(wij, group_dst=5, group=model_group)
+            send_w_7 = isend(wij, group_dst=7, group=model_group)
         case 7:
             buffer_x_6 = get_preallocated_buffer(xij.shape, xdtype, local_rank, device)
             # x: send to 6; recv from 6
-            recv_x_6 = dist.irecv(buffer_x_6, group_src=6, group=model_group)
-            send_x_6 = dist.isend(xij, group_dst=6, group=model_group)
+            recv_x_6 = irecv(buffer_x_6, group_src=6, group=model_group)
+            send_x_6 = isend(xij, group_dst=6, group=model_group)
             buffer_w_4 = get_preallocated_buffer(wij.shape, wdtype, local_rank, device)
             buffer_w_5 = get_preallocated_buffer(wij.shape, wdtype, local_rank, device)
             buffer_w_6 = get_preallocated_buffer(wij.shape, wdtype, local_rank, device)
             # w: send to 1, 3, 5; recv from 4, 5, 6
-            recv_w_4 = dist.irecv(buffer_w_4, group_src=4, group=model_group)
-            recv_w_5 = dist.irecv(buffer_w_5, group_src=5, group=model_group)
-            recv_w_6 = dist.irecv(buffer_w_6, group_src=6, group=model_group)
-            send_w_1 = dist.isend(wij, group_dst=1, group=model_group)
-            send_w_3 = dist.isend(wij, group_dst=3, group=model_group)
-            send_w_5 = dist.isend(wij, group_dst=5, group=model_group)
+            recv_w_4 = irecv(buffer_w_4, group_src=4, group=model_group)
+            recv_w_5 = irecv(buffer_w_5, group_src=5, group=model_group)
+            recv_w_6 = irecv(buffer_w_6, group_src=6, group=model_group)
+            send_w_1 = isend(wij, group_dst=1, group=model_group)
+            send_w_3 = isend(wij, group_dst=3, group=model_group)
+            send_w_5 = isend(wij, group_dst=5, group=model_group)
 
     match mod:
         case 0:
@@ -1176,159 +1244,111 @@ def xw_eightway(
     match mod:
         case 0:
             # x: send to 1; recv from 1
-            send_x = dist.isend(xij, group_dst=1, group=model_group)
-            recv_x = dist.irecv(buffer_x, group_src=1, group=model_group)
+            send_x = isend(xij, group_dst=1, group=model_group)
+            recv_x = irecv(buffer_x, group_src=1, group=model_group)
             # w: send to 2, 4, 6; recv from 2, 4, 6
-            send_w_2 = dist.isend(wij, group_dst=2, group=model_group)
-            send_w_4 = dist.isend(wij, group_dst=4, group=model_group)
-            send_w_6 = dist.isend(wij, group_dst=6, group=model_group)
-            recv_w_2 = dist.irecv(
-                w0[..., split_size:, :], group_src=2, group=model_group
-            )
-            recv_w_4 = dist.irecv(
-                w1[..., :split_size, :], group_src=4, group=model_group
-            )
-            recv_w_6 = dist.irecv(
-                w1[..., split_size:, :], group_src=6, group=model_group
-            )
+            send_w_2 = isend(wij, group_dst=2, group=model_group)
+            send_w_4 = isend(wij, group_dst=4, group=model_group)
+            send_w_6 = isend(wij, group_dst=6, group=model_group)
+            recv_w_2 = irecv(w0[..., split_size:, :], group_src=2, group=model_group)
+            recv_w_4 = irecv(w1[..., :split_size, :], group_src=4, group=model_group)
+            recv_w_6 = irecv(w1[..., split_size:, :], group_src=6, group=model_group)
 
             w0[..., :split_size, :].copy_(wij)
         case 1:
             # x: send to 0; recv from 0
-            recv_x = dist.irecv(buffer_x, group_src=0, group=model_group)
-            send_x = dist.isend(xij, group_dst=0, group=model_group)
+            recv_x = irecv(buffer_x, group_src=0, group=model_group)
+            send_x = isend(xij, group_dst=0, group=model_group)
 
             # w: send to 3, 5, 7; recv from 3, 5, 7
-            send_w_3 = dist.isend(wij, group_dst=3, group=model_group)
-            send_w_5 = dist.isend(wij, group_dst=5, group=model_group)
-            send_w_7 = dist.isend(wij, group_dst=7, group=model_group)
-            recv_w_3 = dist.irecv(
-                w1[..., split_size:, :], group_src=3, group=model_group
-            )
-            recv_w_5 = dist.irecv(
-                w0[..., :split_size, :], group_src=5, group=model_group
-            )
-            recv_w_7 = dist.irecv(
-                w0[..., split_size:, :], group_src=7, group=model_group
-            )
+            send_w_3 = isend(wij, group_dst=3, group=model_group)
+            send_w_5 = isend(wij, group_dst=5, group=model_group)
+            send_w_7 = isend(wij, group_dst=7, group=model_group)
+            recv_w_3 = irecv(w1[..., split_size:, :], group_src=3, group=model_group)
+            recv_w_5 = irecv(w0[..., :split_size, :], group_src=5, group=model_group)
+            recv_w_7 = irecv(w0[..., split_size:, :], group_src=7, group=model_group)
 
             w1[..., :split_size, :].copy_(wij)
         case 2:
             # x: send to 3; recv from 3
-            send_x = dist.isend(xij, group_dst=3, group=model_group)
-            recv_x = dist.irecv(buffer_x, group_src=3, group=model_group)
+            send_x = isend(xij, group_dst=3, group=model_group)
+            recv_x = irecv(buffer_x, group_src=3, group=model_group)
             # w: send to 0, 4, 6; recv from 0, 4, 6
-            recv_w_0 = dist.irecv(
-                w0[..., :split_size, :], group_src=0, group=model_group
-            )
-            send_w_0 = dist.isend(wij, group_dst=0, group=model_group)
-            send_w_4 = dist.isend(wij, group_dst=4, group=model_group)
-            send_w_6 = dist.isend(wij, group_dst=6, group=model_group)
-            recv_w_4 = dist.irecv(
-                w1[..., :split_size, :], group_src=4, group=model_group
-            )
-            recv_w_6 = dist.irecv(
-                w1[..., split_size:, :], group_src=6, group=model_group
-            )
+            recv_w_0 = irecv(w0[..., :split_size, :], group_src=0, group=model_group)
+            send_w_0 = isend(wij, group_dst=0, group=model_group)
+            send_w_4 = isend(wij, group_dst=4, group=model_group)
+            send_w_6 = isend(wij, group_dst=6, group=model_group)
+            recv_w_4 = irecv(w1[..., :split_size, :], group_src=4, group=model_group)
+            recv_w_6 = irecv(w1[..., split_size:, :], group_src=6, group=model_group)
 
             w0[..., split_size:, :].copy_(wij)
         case 3:
             # x: send to 2; recv from 2
-            recv_x = dist.irecv(buffer_x, group_src=2, group=model_group)
-            send_x = dist.isend(xij, group_dst=2, group=model_group)
+            recv_x = irecv(buffer_x, group_src=2, group=model_group)
+            send_x = isend(xij, group_dst=2, group=model_group)
             # w: send to 1, 5, 7; recv from 1, 5, 7
-            recv_w_1 = dist.irecv(
-                w1[..., :split_size, :], group_src=1, group=model_group
-            )
+            recv_w_1 = irecv(w1[..., :split_size, :], group_src=1, group=model_group)
 
-            send_w_1 = dist.isend(wij, group_dst=1, group=model_group)
-            send_w_5 = dist.isend(wij, group_dst=5, group=model_group)
-            send_w_7 = dist.isend(wij, group_dst=7, group=model_group)
-            recv_w_5 = dist.irecv(
-                w0[..., :split_size, :], group_src=5, group=model_group
-            )
-            recv_w_7 = dist.irecv(
-                w0[..., split_size:, :], group_src=7, group=model_group
-            )
+            send_w_1 = isend(wij, group_dst=1, group=model_group)
+            send_w_5 = isend(wij, group_dst=5, group=model_group)
+            send_w_7 = isend(wij, group_dst=7, group=model_group)
+            recv_w_5 = irecv(w0[..., :split_size, :], group_src=5, group=model_group)
+            recv_w_7 = irecv(w0[..., split_size:, :], group_src=7, group=model_group)
 
             w1[..., split_size:, :].copy_(wij)
         case 4:
             # x: send to 5; recv from 5
-            send_x = dist.isend(xij, group_dst=5, group=model_group)
-            recv_x = dist.irecv(buffer_x, group_src=5, group=model_group)
+            send_x = isend(xij, group_dst=5, group=model_group)
+            recv_x = irecv(buffer_x, group_src=5, group=model_group)
             # w: send to 0, 2, 6; recv from 0, 2, 6
-            recv_w_0 = dist.irecv(
-                w0[..., :split_size, :], group_src=0, group=model_group
-            )
-            recv_w_2 = dist.irecv(
-                w0[..., split_size:, :], group_src=2, group=model_group
-            )
-            send_w_0 = dist.isend(wij, group_dst=0, group=model_group)
-            send_w_2 = dist.isend(wij, group_dst=2, group=model_group)
-            send_w_6 = dist.isend(wij, group_dst=6, group=model_group)
-            recv_w_6 = dist.irecv(
-                w1[..., split_size:, :], group_src=6, group=model_group
-            )
+            recv_w_0 = irecv(w0[..., :split_size, :], group_src=0, group=model_group)
+            recv_w_2 = irecv(w0[..., split_size:, :], group_src=2, group=model_group)
+            send_w_0 = isend(wij, group_dst=0, group=model_group)
+            send_w_2 = isend(wij, group_dst=2, group=model_group)
+            send_w_6 = isend(wij, group_dst=6, group=model_group)
+            recv_w_6 = irecv(w1[..., split_size:, :], group_src=6, group=model_group)
 
             w1[..., :split_size, :].copy_(wij)
         case 5:
             # x: send to 4; recv from 4
-            recv_x = dist.irecv(buffer_x, group_src=4, group=model_group)
-            send_x = dist.isend(xij, group_dst=4, group=model_group)
+            recv_x = irecv(buffer_x, group_src=4, group=model_group)
+            send_x = isend(xij, group_dst=4, group=model_group)
             # w: send to 1, 3, 7; recv from 1, 3, 7
-            recv_w_1 = dist.irecv(
-                w1[..., :split_size, :], group_src=1, group=model_group
-            )
-            recv_w_3 = dist.irecv(
-                w1[..., split_size:, :], group_src=3, group=model_group
-            )
+            recv_w_1 = irecv(w1[..., :split_size, :], group_src=1, group=model_group)
+            recv_w_3 = irecv(w1[..., split_size:, :], group_src=3, group=model_group)
 
-            send_w_1 = dist.isend(wij, group_dst=1, group=model_group)
-            send_w_3 = dist.isend(wij, group_dst=3, group=model_group)
-            send_w_7 = dist.isend(wij, group_dst=7, group=model_group)
-            recv_w_7 = dist.irecv(
-                w0[..., split_size:, :], group_src=7, group=model_group
-            )
+            send_w_1 = isend(wij, group_dst=1, group=model_group)
+            send_w_3 = isend(wij, group_dst=3, group=model_group)
+            send_w_7 = isend(wij, group_dst=7, group=model_group)
+            recv_w_7 = irecv(w0[..., split_size:, :], group_src=7, group=model_group)
 
             w0[..., :split_size, :].copy_(wij)
         case 6:
             # x: send to 7; recv from 7
-            send_x = dist.isend(xij, group_dst=7, group=model_group)
-            recv_x = dist.irecv(buffer_x, group_src=7, group=model_group)
+            send_x = isend(xij, group_dst=7, group=model_group)
+            recv_x = irecv(buffer_x, group_src=7, group=model_group)
             # w: send to 0, 2, 4; recv from 0, 2, 4
-            recv_w_0 = dist.irecv(
-                w0[..., :split_size, :], group_src=0, group=model_group
-            )
-            recv_w_2 = dist.irecv(
-                w0[..., split_size:, :], group_src=2, group=model_group
-            )
-            recv_w_4 = dist.irecv(
-                w1[..., :split_size, :], group_src=4, group=model_group
-            )
+            recv_w_0 = irecv(w0[..., :split_size, :], group_src=0, group=model_group)
+            recv_w_2 = irecv(w0[..., split_size:, :], group_src=2, group=model_group)
+            recv_w_4 = irecv(w1[..., :split_size, :], group_src=4, group=model_group)
 
-            send_w_0 = dist.isend(wij, group_dst=0, group=model_group)
-            send_w_2 = dist.isend(wij, group_dst=2, group=model_group)
-            send_w_4 = dist.isend(wij, group_dst=4, group=model_group)
+            send_w_0 = isend(wij, group_dst=0, group=model_group)
+            send_w_2 = isend(wij, group_dst=2, group=model_group)
+            send_w_4 = isend(wij, group_dst=4, group=model_group)
 
             w1[..., split_size:, :].copy_(wij)
         case 7:
             # x: send to 6; recv from 6
-            recv_x = dist.irecv(buffer_x, group_src=6, group=model_group)
-            send_x = dist.isend(xij, group_dst=6, group=model_group)
+            recv_x = irecv(buffer_x, group_src=6, group=model_group)
+            send_x = isend(xij, group_dst=6, group=model_group)
             # w: send to 1, 3, 5; recv from 1, 3, 5
-            recv_w_1 = dist.irecv(
-                w1[..., :split_size, :], group_src=1, group=model_group
-            )
-            recv_w_3 = dist.irecv(
-                w1[..., split_size:, :], group_src=3, group=model_group
-            )
-            recv_w_5 = dist.irecv(
-                w0[..., :split_size, :], group_src=5, group=model_group
-            )
+            recv_w_1 = irecv(w1[..., :split_size, :], group_src=1, group=model_group)
+            recv_w_3 = irecv(w1[..., split_size:, :], group_src=3, group=model_group)
+            recv_w_5 = irecv(w0[..., :split_size, :], group_src=5, group=model_group)
 
-            send_w_1 = dist.isend(wij, group_dst=1, group=model_group)
-            send_w_3 = dist.isend(wij, group_dst=3, group=model_group)
-            send_w_5 = dist.isend(wij, group_dst=5, group=model_group)
+            send_w_1 = isend(wij, group_dst=1, group=model_group)
+            send_w_3 = isend(wij, group_dst=3, group=model_group)
+            send_w_5 = isend(wij, group_dst=5, group=model_group)
 
             w0[..., split_size:, :].copy_(wij)
 
@@ -1470,23 +1490,23 @@ def x_transpose_w_eightway(
             )
             # x0: send to 1; x1: send to 2, 3
             # x: recv from 2, 4, 6
-            send_x_1 = dist.isend(x0, group_dst=1, group=model_group)
-            send_x_2 = dist.isend(x1, group_dst=2, group=model_group)
-            send_x_3 = dist.isend(x1, group_dst=3, group=model_group)
-            recv_x_2 = dist.irecv(buffer_x_2, group_src=2, group=model_group)
-            recv_x_4 = dist.irecv(buffer_x_4, group_src=4, group=model_group)
-            recv_x_6 = dist.irecv(buffer_x_6, group_src=6, group=model_group)
+            send_x_1 = isend(x0, group_dst=1, group=model_group)
+            send_x_2 = isend(x1, group_dst=2, group=model_group)
+            send_x_3 = isend(x1, group_dst=3, group=model_group)
+            recv_x_2 = irecv(buffer_x_2, group_src=2, group=model_group)
+            recv_x_4 = irecv(buffer_x_4, group_src=4, group=model_group)
+            recv_x_6 = irecv(buffer_x_6, group_src=6, group=model_group)
 
             buffer_w_2 = get_preallocated_buffer(wij.shape, wdtype, local_rank, device)
             buffer_w_4 = get_preallocated_buffer(wij.shape, wdtype, local_rank, device)
             buffer_w_6 = get_preallocated_buffer(wij.shape, wdtype, local_rank, device)
             # w: send to 2, 4, 6; recv from 2, 4, 6
-            send_w_2 = dist.isend(wij, group_dst=2, group=model_group)
-            send_w_4 = dist.isend(wij, group_dst=4, group=model_group)
-            send_w_6 = dist.isend(wij, group_dst=6, group=model_group)
-            recv_w_2 = dist.irecv(buffer_w_2, group_src=2, group=model_group)
-            recv_w_4 = dist.irecv(buffer_w_4, group_src=4, group=model_group)
-            recv_w_6 = dist.irecv(buffer_w_6, group_src=6, group=model_group)
+            send_w_2 = isend(wij, group_dst=2, group=model_group)
+            send_w_4 = isend(wij, group_dst=4, group=model_group)
+            send_w_6 = isend(wij, group_dst=6, group=model_group)
+            recv_w_2 = irecv(buffer_w_2, group_src=2, group=model_group)
+            recv_w_4 = irecv(buffer_w_4, group_src=4, group=model_group)
+            recv_w_6 = irecv(buffer_w_6, group_src=6, group=model_group)
         case 1:
             buffer_x_0 = get_preallocated_buffer(
                 x_transpose_shape, xdtype, local_rank, device
@@ -1502,25 +1522,25 @@ def x_transpose_w_eightway(
             )
             # x0: send to 4, 5; x1: send to 6, 7
             # x: recv from 0, 2, 4, 6
-            recv_x_0 = dist.irecv(buffer_x_0, group_src=0, group=model_group)
-            send_x_4 = dist.isend(x0, group_dst=4, group=model_group)
-            send_x_5 = dist.isend(x0, group_dst=5, group=model_group)
-            send_x_6 = dist.isend(x1, group_dst=6, group=model_group)
-            send_x_7 = dist.isend(x1, group_dst=7, group=model_group)
-            recv_x_2 = dist.irecv(buffer_x_2, group_src=2, group=model_group)
-            recv_x_4 = dist.irecv(buffer_x_4, group_src=4, group=model_group)
-            recv_x_6 = dist.irecv(buffer_x_6, group_src=6, group=model_group)
+            recv_x_0 = irecv(buffer_x_0, group_src=0, group=model_group)
+            send_x_4 = isend(x0, group_dst=4, group=model_group)
+            send_x_5 = isend(x0, group_dst=5, group=model_group)
+            send_x_6 = isend(x1, group_dst=6, group=model_group)
+            send_x_7 = isend(x1, group_dst=7, group=model_group)
+            recv_x_2 = irecv(buffer_x_2, group_src=2, group=model_group)
+            recv_x_4 = irecv(buffer_x_4, group_src=4, group=model_group)
+            recv_x_6 = irecv(buffer_x_6, group_src=6, group=model_group)
             buffer_w_3 = get_preallocated_buffer(wij.shape, wdtype, local_rank, device)
             buffer_w_5 = get_preallocated_buffer(wij.shape, wdtype, local_rank, device)
             buffer_w_7 = get_preallocated_buffer(wij.shape, wdtype, local_rank, device)
 
             # w: send to 3, 5, 7; recv from 3, 5, 7
-            send_w_3 = dist.isend(wij, group_dst=3, group=model_group)
-            send_w_5 = dist.isend(wij, group_dst=5, group=model_group)
-            send_w_7 = dist.isend(wij, group_dst=7, group=model_group)
-            recv_w_3 = dist.irecv(buffer_w_3, group_src=3, group=model_group)
-            recv_w_5 = dist.irecv(buffer_w_5, group_src=5, group=model_group)
-            recv_w_7 = dist.irecv(buffer_w_7, group_src=7, group=model_group)
+            send_w_3 = isend(wij, group_dst=3, group=model_group)
+            send_w_5 = isend(wij, group_dst=5, group=model_group)
+            send_w_7 = isend(wij, group_dst=7, group=model_group)
+            recv_w_3 = irecv(buffer_w_3, group_src=3, group=model_group)
+            recv_w_5 = irecv(buffer_w_5, group_src=5, group=model_group)
+            recv_w_7 = irecv(buffer_w_7, group_src=7, group=model_group)
         case 2:
             buffer_x_0 = get_preallocated_buffer(
                 x_transpose_shape, xdtype, local_rank, device
@@ -1533,22 +1553,22 @@ def x_transpose_w_eightway(
             )
             # x0: send to 0, 1; x1: send to 3
             # x: recv from 0, 4, 6
-            recv_x_0 = dist.irecv(buffer_x_0, group_src=0, group=model_group)
-            send_x_0 = dist.isend(x0, group_dst=0, group=model_group)
-            send_x_1 = dist.isend(x0, group_dst=1, group=model_group)
-            send_x_3 = dist.isend(x1, group_dst=3, group=model_group)
-            recv_x_4 = dist.irecv(buffer_x_4, group_src=4, group=model_group)
-            recv_x_6 = dist.irecv(buffer_x_6, group_src=6, group=model_group)
+            recv_x_0 = irecv(buffer_x_0, group_src=0, group=model_group)
+            send_x_0 = isend(x0, group_dst=0, group=model_group)
+            send_x_1 = isend(x0, group_dst=1, group=model_group)
+            send_x_3 = isend(x1, group_dst=3, group=model_group)
+            recv_x_4 = irecv(buffer_x_4, group_src=4, group=model_group)
+            recv_x_6 = irecv(buffer_x_6, group_src=6, group=model_group)
             buffer_w_0 = get_preallocated_buffer(wij.shape, wdtype, local_rank, device)
             buffer_w_4 = get_preallocated_buffer(wij.shape, wdtype, local_rank, device)
             buffer_w_6 = get_preallocated_buffer(wij.shape, wdtype, local_rank, device)
             # w: send to 0, 4, 6; recv from 0, 4, 6
-            recv_w_0 = dist.irecv(buffer_w_0, group_src=0, group=model_group)
-            send_w_0 = dist.isend(wij, group_dst=0, group=model_group)
-            send_w_4 = dist.isend(wij, group_dst=4, group=model_group)
-            send_w_6 = dist.isend(wij, group_dst=6, group=model_group)
-            recv_w_4 = dist.irecv(buffer_w_4, group_src=4, group=model_group)
-            recv_w_6 = dist.irecv(buffer_w_6, group_src=6, group=model_group)
+            recv_w_0 = irecv(buffer_w_0, group_src=0, group=model_group)
+            send_w_0 = isend(wij, group_dst=0, group=model_group)
+            send_w_4 = isend(wij, group_dst=4, group=model_group)
+            send_w_6 = isend(wij, group_dst=6, group=model_group)
+            recv_w_4 = irecv(buffer_w_4, group_src=4, group=model_group)
+            recv_w_6 = irecv(buffer_w_6, group_src=6, group=model_group)
         case 3:
             buffer_x_0 = get_preallocated_buffer(
                 x_transpose_shape, xdtype, local_rank, device
@@ -1564,25 +1584,25 @@ def x_transpose_w_eightway(
             )
             # x0: send to 4, 5; x1: send to 6, 7
             # x: recv from 0, 2, 4, 6
-            recv_x_0 = dist.irecv(buffer_x_0, group_src=0, group=model_group)
-            recv_x_2 = dist.irecv(buffer_x_2, group_src=2, group=model_group)
-            send_x_4 = dist.isend(x0, group_dst=4, group=model_group)
-            send_x_5 = dist.isend(x0, group_dst=5, group=model_group)
-            send_x_6 = dist.isend(x1, group_dst=6, group=model_group)
-            send_x_7 = dist.isend(x1, group_dst=7, group=model_group)
-            recv_x_4 = dist.irecv(buffer_x_4, group_src=4, group=model_group)
-            recv_x_6 = dist.irecv(buffer_x_6, group_src=6, group=model_group)
+            recv_x_0 = irecv(buffer_x_0, group_src=0, group=model_group)
+            recv_x_2 = irecv(buffer_x_2, group_src=2, group=model_group)
+            send_x_4 = isend(x0, group_dst=4, group=model_group)
+            send_x_5 = isend(x0, group_dst=5, group=model_group)
+            send_x_6 = isend(x1, group_dst=6, group=model_group)
+            send_x_7 = isend(x1, group_dst=7, group=model_group)
+            recv_x_4 = irecv(buffer_x_4, group_src=4, group=model_group)
+            recv_x_6 = irecv(buffer_x_6, group_src=6, group=model_group)
 
             buffer_w_1 = get_preallocated_buffer(wij.shape, wdtype, local_rank, device)
             buffer_w_5 = get_preallocated_buffer(wij.shape, wdtype, local_rank, device)
             buffer_w_7 = get_preallocated_buffer(wij.shape, wdtype, local_rank, device)
             # w: send to 1, 5, 7; recv from 1, 5, 7
-            recv_w_1 = dist.irecv(buffer_w_1, group_src=1, group=model_group)
-            send_w_1 = dist.isend(wij, group_dst=1, group=model_group)
-            send_w_5 = dist.isend(wij, group_dst=5, group=model_group)
-            send_w_7 = dist.isend(wij, group_dst=7, group=model_group)
-            recv_w_5 = dist.irecv(buffer_w_5, group_src=5, group=model_group)
-            recv_w_7 = dist.irecv(buffer_w_7, group_src=7, group=model_group)
+            recv_w_1 = irecv(buffer_w_1, group_src=1, group=model_group)
+            send_w_1 = isend(wij, group_dst=1, group=model_group)
+            send_w_5 = isend(wij, group_dst=5, group=model_group)
+            send_w_7 = isend(wij, group_dst=7, group=model_group)
+            recv_w_5 = irecv(buffer_w_5, group_src=5, group=model_group)
+            recv_w_7 = irecv(buffer_w_7, group_src=7, group=model_group)
         case 4:
             buffer_x_1 = get_preallocated_buffer(
                 x_transpose_shape, xdtype, local_rank, device
@@ -1598,25 +1618,25 @@ def x_transpose_w_eightway(
             )
             # x0: send to 0, 1; x1: send to 2, 3
             # x: recv from 1, 3, 5, 7
-            recv_x_1 = dist.irecv(buffer_x_1, group_src=1, group=model_group)
-            recv_x_3 = dist.irecv(buffer_x_3, group_src=3, group=model_group)
-            send_x_0 = dist.isend(x0, group_dst=0, group=model_group)
-            send_x_1 = dist.isend(x0, group_dst=1, group=model_group)
-            send_x_2 = dist.isend(x1, group_dst=2, group=model_group)
-            send_x_3 = dist.isend(x1, group_dst=3, group=model_group)
-            recv_x_5 = dist.irecv(buffer_x_5, group_src=5, group=model_group)
-            recv_x_7 = dist.irecv(buffer_x_7, group_src=7, group=model_group)
+            recv_x_1 = irecv(buffer_x_1, group_src=1, group=model_group)
+            recv_x_3 = irecv(buffer_x_3, group_src=3, group=model_group)
+            send_x_0 = isend(x0, group_dst=0, group=model_group)
+            send_x_1 = isend(x0, group_dst=1, group=model_group)
+            send_x_2 = isend(x1, group_dst=2, group=model_group)
+            send_x_3 = isend(x1, group_dst=3, group=model_group)
+            recv_x_5 = irecv(buffer_x_5, group_src=5, group=model_group)
+            recv_x_7 = irecv(buffer_x_7, group_src=7, group=model_group)
 
             buffer_w_0 = get_preallocated_buffer(wij.shape, wdtype, local_rank, device)
             buffer_w_2 = get_preallocated_buffer(wij.shape, wdtype, local_rank, device)
             buffer_w_6 = get_preallocated_buffer(wij.shape, wdtype, local_rank, device)
             # w: send to 0, 2, 6; recv from 0, 2, 6
-            recv_w_0 = dist.irecv(buffer_w_0, group_src=0, group=model_group)
-            recv_w_2 = dist.irecv(buffer_w_2, group_src=2, group=model_group)
-            send_w_0 = dist.isend(wij, group_dst=0, group=model_group)
-            send_w_2 = dist.isend(wij, group_dst=2, group=model_group)
-            send_w_6 = dist.isend(wij, group_dst=6, group=model_group)
-            recv_w_6 = dist.irecv(buffer_w_6, group_src=6, group=model_group)
+            recv_w_0 = irecv(buffer_w_0, group_src=0, group=model_group)
+            recv_w_2 = irecv(buffer_w_2, group_src=2, group=model_group)
+            send_w_0 = isend(wij, group_dst=0, group=model_group)
+            send_w_2 = isend(wij, group_dst=2, group=model_group)
+            send_w_6 = isend(wij, group_dst=6, group=model_group)
+            recv_w_6 = irecv(buffer_w_6, group_src=6, group=model_group)
         case 5:
             buffer_x_1 = get_preallocated_buffer(
                 x_transpose_shape, xdtype, local_rank, device
@@ -1629,22 +1649,22 @@ def x_transpose_w_eightway(
             )
             # x0: send to 4; x1: send to 6, 7
             # x: recv from 1, 3, 7
-            recv_x_1 = dist.irecv(buffer_x_1, group_src=1, group=model_group)
-            recv_x_3 = dist.irecv(buffer_x_3, group_src=3, group=model_group)
-            send_x_4 = dist.isend(x0, group_dst=4, group=model_group)
-            send_x_6 = dist.isend(x1, group_dst=6, group=model_group)
-            send_x_7 = dist.isend(x1, group_dst=7, group=model_group)
-            recv_x_7 = dist.irecv(buffer_x_7, group_src=7, group=model_group)
+            recv_x_1 = irecv(buffer_x_1, group_src=1, group=model_group)
+            recv_x_3 = irecv(buffer_x_3, group_src=3, group=model_group)
+            send_x_4 = isend(x0, group_dst=4, group=model_group)
+            send_x_6 = isend(x1, group_dst=6, group=model_group)
+            send_x_7 = isend(x1, group_dst=7, group=model_group)
+            recv_x_7 = irecv(buffer_x_7, group_src=7, group=model_group)
             buffer_w_1 = get_preallocated_buffer(wij.shape, wdtype, local_rank, device)
             buffer_w_3 = get_preallocated_buffer(wij.shape, wdtype, local_rank, device)
             buffer_w_7 = get_preallocated_buffer(wij.shape, wdtype, local_rank, device)
             # w: send to 1, 3, 7; recv from 1, 3, 7
-            recv_w_1 = dist.irecv(buffer_w_1, group_src=1, group=model_group)
-            recv_w_3 = dist.irecv(buffer_w_3, group_src=3, group=model_group)
-            send_w_1 = dist.isend(wij, group_dst=1, group=model_group)
-            send_w_3 = dist.isend(wij, group_dst=3, group=model_group)
-            send_w_7 = dist.isend(wij, group_dst=7, group=model_group)
-            recv_w_7 = dist.irecv(buffer_w_7, group_src=7, group=model_group)
+            recv_w_1 = irecv(buffer_w_1, group_src=1, group=model_group)
+            recv_w_3 = irecv(buffer_w_3, group_src=3, group=model_group)
+            send_w_1 = isend(wij, group_dst=1, group=model_group)
+            send_w_3 = isend(wij, group_dst=3, group=model_group)
+            send_w_7 = isend(wij, group_dst=7, group=model_group)
+            recv_w_7 = irecv(buffer_w_7, group_src=7, group=model_group)
         case 6:
             buffer_x_1 = get_preallocated_buffer(
                 x_transpose_shape, xdtype, local_rank, device
@@ -1660,24 +1680,24 @@ def x_transpose_w_eightway(
             )
             # x0: send to 0, 1; x1: send to 2, 3
             # x: recv from 1, 3, 5, 7
-            recv_x_1 = dist.irecv(buffer_x_1, group_src=1, group=model_group)
-            recv_x_3 = dist.irecv(buffer_x_3, group_src=3, group=model_group)
-            recv_x_5 = dist.irecv(buffer_x_5, group_src=5, group=model_group)
-            send_x_0 = dist.isend(x0, group_dst=0, group=model_group)
-            send_x_1 = dist.isend(x0, group_dst=1, group=model_group)
-            send_x_2 = dist.isend(x1, group_dst=2, group=model_group)
-            send_x_3 = dist.isend(x1, group_dst=3, group=model_group)
-            recv_x_7 = dist.irecv(buffer_x_7, group_src=7, group=model_group)
+            recv_x_1 = irecv(buffer_x_1, group_src=1, group=model_group)
+            recv_x_3 = irecv(buffer_x_3, group_src=3, group=model_group)
+            recv_x_5 = irecv(buffer_x_5, group_src=5, group=model_group)
+            send_x_0 = isend(x0, group_dst=0, group=model_group)
+            send_x_1 = isend(x0, group_dst=1, group=model_group)
+            send_x_2 = isend(x1, group_dst=2, group=model_group)
+            send_x_3 = isend(x1, group_dst=3, group=model_group)
+            recv_x_7 = irecv(buffer_x_7, group_src=7, group=model_group)
             buffer_w_0 = get_preallocated_buffer(wij.shape, wdtype, local_rank, device)
             buffer_w_2 = get_preallocated_buffer(wij.shape, wdtype, local_rank, device)
             buffer_w_4 = get_preallocated_buffer(wij.shape, wdtype, local_rank, device)
             # w: send to 0, 2, 4; recv from 0, 2, 4
-            recv_w_0 = dist.irecv(buffer_w_0, group_src=0, group=model_group)
-            recv_w_2 = dist.irecv(buffer_w_2, group_src=2, group=model_group)
-            recv_w_4 = dist.irecv(buffer_w_4, group_src=4, group=model_group)
-            send_w_0 = dist.isend(wij, group_dst=0, group=model_group)
-            send_w_2 = dist.isend(wij, group_dst=2, group=model_group)
-            send_w_4 = dist.isend(wij, group_dst=4, group=model_group)
+            recv_w_0 = irecv(buffer_w_0, group_src=0, group=model_group)
+            recv_w_2 = irecv(buffer_w_2, group_src=2, group=model_group)
+            recv_w_4 = irecv(buffer_w_4, group_src=4, group=model_group)
+            send_w_0 = isend(wij, group_dst=0, group=model_group)
+            send_w_2 = isend(wij, group_dst=2, group=model_group)
+            send_w_4 = isend(wij, group_dst=4, group=model_group)
         case 7:
             buffer_x_1 = get_preallocated_buffer(
                 x_transpose_shape, xdtype, local_rank, device
@@ -1690,22 +1710,22 @@ def x_transpose_w_eightway(
             )
             # x0: send to 4, 5; x1: send to 6
             # x: recv from 1, 3, 5
-            recv_x_1 = dist.irecv(buffer_x_1, group_src=1, group=model_group)
-            recv_x_3 = dist.irecv(buffer_x_3, group_src=3, group=model_group)
-            recv_x_5 = dist.irecv(buffer_x_5, group_src=5, group=model_group)
-            send_x_4 = dist.isend(x0, group_dst=4, group=model_group)
-            send_x_5 = dist.isend(x0, group_dst=5, group=model_group)
-            send_x_6 = dist.isend(x1, group_dst=6, group=model_group)
+            recv_x_1 = irecv(buffer_x_1, group_src=1, group=model_group)
+            recv_x_3 = irecv(buffer_x_3, group_src=3, group=model_group)
+            recv_x_5 = irecv(buffer_x_5, group_src=5, group=model_group)
+            send_x_4 = isend(x0, group_dst=4, group=model_group)
+            send_x_5 = isend(x0, group_dst=5, group=model_group)
+            send_x_6 = isend(x1, group_dst=6, group=model_group)
             buffer_w_1 = get_preallocated_buffer(wij.shape, wdtype, local_rank, device)
             buffer_w_3 = get_preallocated_buffer(wij.shape, wdtype, local_rank, device)
             buffer_w_5 = get_preallocated_buffer(wij.shape, wdtype, local_rank, device)
             # w: send to 1, 3, 5; recv from 1, 3, 5
-            recv_w_1 = dist.irecv(buffer_w_1, group_src=1, group=model_group)
-            recv_w_3 = dist.irecv(buffer_w_3, group_src=3, group=model_group)
-            recv_w_5 = dist.irecv(buffer_w_5, group_src=5, group=model_group)
-            send_w_1 = dist.isend(wij, group_dst=1, group=model_group)
-            send_w_3 = dist.isend(wij, group_dst=3, group=model_group)
-            send_w_5 = dist.isend(wij, group_dst=5, group=model_group)
+            recv_w_1 = irecv(buffer_w_1, group_src=1, group=model_group)
+            recv_w_3 = irecv(buffer_w_3, group_src=3, group=model_group)
+            recv_w_5 = irecv(buffer_w_5, group_src=5, group=model_group)
+            send_w_1 = isend(wij, group_dst=1, group=model_group)
+            send_w_3 = isend(wij, group_dst=3, group=model_group)
+            send_w_5 = isend(wij, group_dst=5, group=model_group)
 
     match mod:
         case 0:
@@ -1935,159 +1955,111 @@ def fused_xw_xtw_eightway(
     match mod:
         case 0:
             # grad: send to 1; recv from 1
-            send_x = dist.isend(grad_output, group_dst=1, group=model_group)
-            recv_x = dist.irecv(buffer_x, group_src=1, group=model_group)
+            send_x = isend(grad_output, group_dst=1, group=model_group)
+            recv_x = irecv(buffer_x, group_src=1, group=model_group)
             # w: send to 2, 4, 6; recv from 2, 4, 6
-            send_w_2 = dist.isend(weight, group_dst=2, group=model_group)
-            send_w_4 = dist.isend(weight, group_dst=4, group=model_group)
-            send_w_6 = dist.isend(weight, group_dst=6, group=model_group)
-            recv_w_2 = dist.irecv(
-                w0[..., split_size:, :], group_src=2, group=model_group
-            )
-            recv_w_4 = dist.irecv(
-                w1[..., :split_size, :], group_src=4, group=model_group
-            )
-            recv_w_6 = dist.irecv(
-                w1[..., split_size:, :], group_src=6, group=model_group
-            )
+            send_w_2 = isend(weight, group_dst=2, group=model_group)
+            send_w_4 = isend(weight, group_dst=4, group=model_group)
+            send_w_6 = isend(weight, group_dst=6, group=model_group)
+            recv_w_2 = irecv(w0[..., split_size:, :], group_src=2, group=model_group)
+            recv_w_4 = irecv(w1[..., :split_size, :], group_src=4, group=model_group)
+            recv_w_6 = irecv(w1[..., split_size:, :], group_src=6, group=model_group)
 
             w0[..., :split_size, :].copy_(weight)
         case 1:
             # grad: send to 0; recv from 0
-            recv_x = dist.irecv(buffer_x, group_src=0, group=model_group)
-            send_x = dist.isend(grad_output, group_dst=0, group=model_group)
+            recv_x = irecv(buffer_x, group_src=0, group=model_group)
+            send_x = isend(grad_output, group_dst=0, group=model_group)
 
             # w: send to 3, 5, 7; recv from 3, 5, 7
-            send_w_3 = dist.isend(weight, group_dst=3, group=model_group)
-            send_w_5 = dist.isend(weight, group_dst=5, group=model_group)
-            send_w_7 = dist.isend(weight, group_dst=7, group=model_group)
-            recv_w_3 = dist.irecv(
-                w1[..., split_size:, :], group_src=3, group=model_group
-            )
-            recv_w_5 = dist.irecv(
-                w0[..., :split_size, :], group_src=5, group=model_group
-            )
-            recv_w_7 = dist.irecv(
-                w0[..., split_size:, :], group_src=7, group=model_group
-            )
+            send_w_3 = isend(weight, group_dst=3, group=model_group)
+            send_w_5 = isend(weight, group_dst=5, group=model_group)
+            send_w_7 = isend(weight, group_dst=7, group=model_group)
+            recv_w_3 = irecv(w1[..., split_size:, :], group_src=3, group=model_group)
+            recv_w_5 = irecv(w0[..., :split_size, :], group_src=5, group=model_group)
+            recv_w_7 = irecv(w0[..., split_size:, :], group_src=7, group=model_group)
 
             w1[..., :split_size, :].copy_(weight)
         case 2:
             # grad: send to 3; recv from 3
-            send_x = dist.isend(grad_output, group_dst=3, group=model_group)
-            recv_x = dist.irecv(buffer_x, group_src=3, group=model_group)
+            send_x = isend(grad_output, group_dst=3, group=model_group)
+            recv_x = irecv(buffer_x, group_src=3, group=model_group)
             # w: send to 0, 4, 6; recv from 0, 4, 6
-            recv_w_0 = dist.irecv(
-                w0[..., :split_size, :], group_src=0, group=model_group
-            )
-            send_w_0 = dist.isend(weight, group_dst=0, group=model_group)
-            send_w_4 = dist.isend(weight, group_dst=4, group=model_group)
-            send_w_6 = dist.isend(weight, group_dst=6, group=model_group)
-            recv_w_4 = dist.irecv(
-                w1[..., :split_size, :], group_src=4, group=model_group
-            )
-            recv_w_6 = dist.irecv(
-                w1[..., split_size:, :], group_src=6, group=model_group
-            )
+            recv_w_0 = irecv(w0[..., :split_size, :], group_src=0, group=model_group)
+            send_w_0 = isend(weight, group_dst=0, group=model_group)
+            send_w_4 = isend(weight, group_dst=4, group=model_group)
+            send_w_6 = isend(weight, group_dst=6, group=model_group)
+            recv_w_4 = irecv(w1[..., :split_size, :], group_src=4, group=model_group)
+            recv_w_6 = irecv(w1[..., split_size:, :], group_src=6, group=model_group)
 
             w0[..., split_size:, :].copy_(weight)
         case 3:
             # grad: send to 2; recv from 2
-            recv_x = dist.irecv(buffer_x, group_src=2, group=model_group)
-            send_x = dist.isend(grad_output, group_dst=2, group=model_group)
+            recv_x = irecv(buffer_x, group_src=2, group=model_group)
+            send_x = isend(grad_output, group_dst=2, group=model_group)
             # w: send to 1, 5, 7; recv from 1, 5, 7
-            recv_w_1 = dist.irecv(
-                w1[..., :split_size, :], group_src=1, group=model_group
-            )
+            recv_w_1 = irecv(w1[..., :split_size, :], group_src=1, group=model_group)
 
-            send_w_1 = dist.isend(weight, group_dst=1, group=model_group)
-            send_w_5 = dist.isend(weight, group_dst=5, group=model_group)
-            send_w_7 = dist.isend(weight, group_dst=7, group=model_group)
-            recv_w_5 = dist.irecv(
-                w0[..., :split_size, :], group_src=5, group=model_group
-            )
-            recv_w_7 = dist.irecv(
-                w0[..., split_size:, :], group_src=7, group=model_group
-            )
+            send_w_1 = isend(weight, group_dst=1, group=model_group)
+            send_w_5 = isend(weight, group_dst=5, group=model_group)
+            send_w_7 = isend(weight, group_dst=7, group=model_group)
+            recv_w_5 = irecv(w0[..., :split_size, :], group_src=5, group=model_group)
+            recv_w_7 = irecv(w0[..., split_size:, :], group_src=7, group=model_group)
 
             w1[..., split_size:, :].copy_(weight)
         case 4:
             # grad: send to 5; recv from 5
-            send_x = dist.isend(grad_output, group_dst=5, group=model_group)
-            recv_x = dist.irecv(buffer_x, group_src=5, group=model_group)
+            send_x = isend(grad_output, group_dst=5, group=model_group)
+            recv_x = irecv(buffer_x, group_src=5, group=model_group)
             # w: send to 0, 2, 6; recv from 0, 2, 6
-            recv_w_0 = dist.irecv(
-                w0[..., :split_size, :], group_src=0, group=model_group
-            )
-            recv_w_2 = dist.irecv(
-                w0[..., split_size:, :], group_src=2, group=model_group
-            )
-            send_w_0 = dist.isend(weight, group_dst=0, group=model_group)
-            send_w_2 = dist.isend(weight, group_dst=2, group=model_group)
-            send_w_6 = dist.isend(weight, group_dst=6, group=model_group)
-            recv_w_6 = dist.irecv(
-                w1[..., split_size:, :], group_src=6, group=model_group
-            )
+            recv_w_0 = irecv(w0[..., :split_size, :], group_src=0, group=model_group)
+            recv_w_2 = irecv(w0[..., split_size:, :], group_src=2, group=model_group)
+            send_w_0 = isend(weight, group_dst=0, group=model_group)
+            send_w_2 = isend(weight, group_dst=2, group=model_group)
+            send_w_6 = isend(weight, group_dst=6, group=model_group)
+            recv_w_6 = irecv(w1[..., split_size:, :], group_src=6, group=model_group)
 
             w1[..., :split_size, :].copy_(weight)
         case 5:
             # grad: send to 4; recv from 4
-            recv_x = dist.irecv(buffer_x, group_src=4, group=model_group)
-            send_x = dist.isend(grad_output, group_dst=4, group=model_group)
+            recv_x = irecv(buffer_x, group_src=4, group=model_group)
+            send_x = isend(grad_output, group_dst=4, group=model_group)
             # w: send to 1, 3, 7; recv from 1, 3, 7
-            recv_w_1 = dist.irecv(
-                w1[..., :split_size, :], group_src=1, group=model_group
-            )
-            recv_w_3 = dist.irecv(
-                w1[..., split_size:, :], group_src=3, group=model_group
-            )
+            recv_w_1 = irecv(w1[..., :split_size, :], group_src=1, group=model_group)
+            recv_w_3 = irecv(w1[..., split_size:, :], group_src=3, group=model_group)
 
-            send_w_1 = dist.isend(weight, group_dst=1, group=model_group)
-            send_w_3 = dist.isend(weight, group_dst=3, group=model_group)
-            send_w_7 = dist.isend(weight, group_dst=7, group=model_group)
-            recv_w_7 = dist.irecv(
-                w0[..., split_size:, :], group_src=7, group=model_group
-            )
+            send_w_1 = isend(weight, group_dst=1, group=model_group)
+            send_w_3 = isend(weight, group_dst=3, group=model_group)
+            send_w_7 = isend(weight, group_dst=7, group=model_group)
+            recv_w_7 = irecv(w0[..., split_size:, :], group_src=7, group=model_group)
 
             w0[..., :split_size, :].copy_(weight)
         case 6:
             # grad: send to 7; recv from 7
-            send_x = dist.isend(grad_output, group_dst=7, group=model_group)
-            recv_x = dist.irecv(buffer_x, group_src=7, group=model_group)
+            send_x = isend(grad_output, group_dst=7, group=model_group)
+            recv_x = irecv(buffer_x, group_src=7, group=model_group)
             # w: send to 0, 2, 4; recv from 0, 2, 4
-            recv_w_0 = dist.irecv(
-                w0[..., :split_size, :], group_src=0, group=model_group
-            )
-            recv_w_2 = dist.irecv(
-                w0[..., split_size:, :], group_src=2, group=model_group
-            )
-            recv_w_4 = dist.irecv(
-                w1[..., :split_size, :], group_src=4, group=model_group
-            )
+            recv_w_0 = irecv(w0[..., :split_size, :], group_src=0, group=model_group)
+            recv_w_2 = irecv(w0[..., split_size:, :], group_src=2, group=model_group)
+            recv_w_4 = irecv(w1[..., :split_size, :], group_src=4, group=model_group)
 
-            send_w_0 = dist.isend(weight, group_dst=0, group=model_group)
-            send_w_2 = dist.isend(weight, group_dst=2, group=model_group)
-            send_w_4 = dist.isend(weight, group_dst=4, group=model_group)
+            send_w_0 = isend(weight, group_dst=0, group=model_group)
+            send_w_2 = isend(weight, group_dst=2, group=model_group)
+            send_w_4 = isend(weight, group_dst=4, group=model_group)
 
             w1[..., split_size:, :].copy_(weight)
         case 7:
             # grad: send to 6; recv from 6
-            recv_x = dist.irecv(buffer_x, group_src=6, group=model_group)
-            send_x = dist.isend(grad_output, group_dst=6, group=model_group)
+            recv_x = irecv(buffer_x, group_src=6, group=model_group)
+            send_x = isend(grad_output, group_dst=6, group=model_group)
             # w: send to 1, 3, 5; recv from 1, 3, 5
-            recv_w_1 = dist.irecv(
-                w1[..., :split_size, :], group_src=1, group=model_group
-            )
-            recv_w_3 = dist.irecv(
-                w1[..., split_size:, :], group_src=3, group=model_group
-            )
-            recv_w_5 = dist.irecv(
-                w0[..., :split_size, :], group_src=5, group=model_group
-            )
+            recv_w_1 = irecv(w1[..., :split_size, :], group_src=1, group=model_group)
+            recv_w_3 = irecv(w1[..., split_size:, :], group_src=3, group=model_group)
+            recv_w_5 = irecv(w0[..., :split_size, :], group_src=5, group=model_group)
 
-            send_w_1 = dist.isend(weight, group_dst=1, group=model_group)
-            send_w_3 = dist.isend(weight, group_dst=3, group=model_group)
-            send_w_5 = dist.isend(weight, group_dst=5, group=model_group)
+            send_w_1 = isend(weight, group_dst=1, group=model_group)
+            send_w_3 = isend(weight, group_dst=3, group=model_group)
+            send_w_5 = isend(weight, group_dst=5, group=model_group)
 
             w0[..., split_size:, :].copy_(weight)
 
@@ -2105,12 +2077,12 @@ def fused_xw_xtw_eightway(
             )
             # t_x0: send to 1; t_x1: send to 2, 3
             # t_x: recv from 2, 4, 6
-            t_send_x_1 = dist.isend(t_x0, group_dst=1, group=model_group)
-            t_send_x_2 = dist.isend(t_x1, group_dst=2, group=model_group)
-            t_send_x_3 = dist.isend(t_x1, group_dst=3, group=model_group)
-            t_recv_x_2 = dist.irecv(t_buffer_x_2, group_src=2, group=model_group)
-            t_recv_x_4 = dist.irecv(t_buffer_x_4, group_src=4, group=model_group)
-            t_recv_x_6 = dist.irecv(t_buffer_x_6, group_src=6, group=model_group)
+            t_send_x_1 = isend(t_x0, group_dst=1, group=model_group)
+            t_send_x_2 = isend(t_x1, group_dst=2, group=model_group)
+            t_send_x_3 = isend(t_x1, group_dst=3, group=model_group)
+            t_recv_x_2 = irecv(t_buffer_x_2, group_src=2, group=model_group)
+            t_recv_x_4 = irecv(t_buffer_x_4, group_src=4, group=model_group)
+            t_recv_x_6 = irecv(t_buffer_x_6, group_src=6, group=model_group)
 
             t_buffer_w_2 = get_preallocated_buffer(
                 input.shape, t_wdtype, local_rank, device
@@ -2122,12 +2094,12 @@ def fused_xw_xtw_eightway(
                 input.shape, t_wdtype, local_rank, device
             )
             # input: send to 2, 4, 6; recv from 2, 4, 6
-            t_send_w_2 = dist.isend(input, group_dst=2, group=model_group)
-            t_send_w_4 = dist.isend(input, group_dst=4, group=model_group)
-            t_send_w_6 = dist.isend(input, group_dst=6, group=model_group)
-            t_recv_w_2 = dist.irecv(t_buffer_w_2, group_src=2, group=model_group)
-            t_recv_w_4 = dist.irecv(t_buffer_w_4, group_src=4, group=model_group)
-            t_recv_w_6 = dist.irecv(t_buffer_w_6, group_src=6, group=model_group)
+            t_send_w_2 = isend(input, group_dst=2, group=model_group)
+            t_send_w_4 = isend(input, group_dst=4, group=model_group)
+            t_send_w_6 = isend(input, group_dst=6, group=model_group)
+            t_recv_w_2 = irecv(t_buffer_w_2, group_src=2, group=model_group)
+            t_recv_w_4 = irecv(t_buffer_w_4, group_src=4, group=model_group)
+            t_recv_w_6 = irecv(t_buffer_w_6, group_src=6, group=model_group)
         case 1:
             t_buffer_x_0 = get_preallocated_buffer(
                 t_x_transpose_shape, t_xdtype, local_rank, device
@@ -2143,14 +2115,14 @@ def fused_xw_xtw_eightway(
             )
             # t_x0: send to 4, 5; t_x1: send to 6, 7
             # t_x: recv from 0, 2, 4, 6
-            t_recv_x_0 = dist.irecv(t_buffer_x_0, group_src=0, group=model_group)
-            t_send_x_4 = dist.isend(t_x0, group_dst=4, group=model_group)
-            t_send_x_5 = dist.isend(t_x0, group_dst=5, group=model_group)
-            t_send_x_6 = dist.isend(t_x1, group_dst=6, group=model_group)
-            t_send_x_7 = dist.isend(t_x1, group_dst=7, group=model_group)
-            t_recv_x_2 = dist.irecv(t_buffer_x_2, group_src=2, group=model_group)
-            t_recv_x_4 = dist.irecv(t_buffer_x_4, group_src=4, group=model_group)
-            t_recv_x_6 = dist.irecv(t_buffer_x_6, group_src=6, group=model_group)
+            t_recv_x_0 = irecv(t_buffer_x_0, group_src=0, group=model_group)
+            t_send_x_4 = isend(t_x0, group_dst=4, group=model_group)
+            t_send_x_5 = isend(t_x0, group_dst=5, group=model_group)
+            t_send_x_6 = isend(t_x1, group_dst=6, group=model_group)
+            t_send_x_7 = isend(t_x1, group_dst=7, group=model_group)
+            t_recv_x_2 = irecv(t_buffer_x_2, group_src=2, group=model_group)
+            t_recv_x_4 = irecv(t_buffer_x_4, group_src=4, group=model_group)
+            t_recv_x_6 = irecv(t_buffer_x_6, group_src=6, group=model_group)
             t_buffer_w_3 = get_preallocated_buffer(
                 input.shape, t_wdtype, local_rank, device
             )
@@ -2162,12 +2134,12 @@ def fused_xw_xtw_eightway(
             )
 
             # input: send to 3, 5, 7; recv from 3, 5, 7
-            t_send_w_3 = dist.isend(input, group_dst=3, group=model_group)
-            t_send_w_5 = dist.isend(input, group_dst=5, group=model_group)
-            t_send_w_7 = dist.isend(input, group_dst=7, group=model_group)
-            t_recv_w_3 = dist.irecv(t_buffer_w_3, group_src=3, group=model_group)
-            t_recv_w_5 = dist.irecv(t_buffer_w_5, group_src=5, group=model_group)
-            t_recv_w_7 = dist.irecv(t_buffer_w_7, group_src=7, group=model_group)
+            t_send_w_3 = isend(input, group_dst=3, group=model_group)
+            t_send_w_5 = isend(input, group_dst=5, group=model_group)
+            t_send_w_7 = isend(input, group_dst=7, group=model_group)
+            t_recv_w_3 = irecv(t_buffer_w_3, group_src=3, group=model_group)
+            t_recv_w_5 = irecv(t_buffer_w_5, group_src=5, group=model_group)
+            t_recv_w_7 = irecv(t_buffer_w_7, group_src=7, group=model_group)
         case 2:
             t_buffer_x_0 = get_preallocated_buffer(
                 t_x_transpose_shape, t_xdtype, local_rank, device
@@ -2180,12 +2152,12 @@ def fused_xw_xtw_eightway(
             )
             # t_x0: send to 0, 1; t_x1: send to 3
             # t_x: recv from 0, 4, 6
-            t_recv_x_0 = dist.irecv(t_buffer_x_0, group_src=0, group=model_group)
-            t_send_x_0 = dist.isend(t_x0, group_dst=0, group=model_group)
-            t_send_x_1 = dist.isend(t_x0, group_dst=1, group=model_group)
-            t_send_x_3 = dist.isend(t_x1, group_dst=3, group=model_group)
-            t_recv_x_4 = dist.irecv(t_buffer_x_4, group_src=4, group=model_group)
-            t_recv_x_6 = dist.irecv(t_buffer_x_6, group_src=6, group=model_group)
+            t_recv_x_0 = irecv(t_buffer_x_0, group_src=0, group=model_group)
+            t_send_x_0 = isend(t_x0, group_dst=0, group=model_group)
+            t_send_x_1 = isend(t_x0, group_dst=1, group=model_group)
+            t_send_x_3 = isend(t_x1, group_dst=3, group=model_group)
+            t_recv_x_4 = irecv(t_buffer_x_4, group_src=4, group=model_group)
+            t_recv_x_6 = irecv(t_buffer_x_6, group_src=6, group=model_group)
             t_buffer_w_0 = get_preallocated_buffer(
                 input.shape, t_wdtype, local_rank, device
             )
@@ -2196,12 +2168,12 @@ def fused_xw_xtw_eightway(
                 input.shape, t_wdtype, local_rank, device
             )
             # input: send to 0, 4, 6; recv from 0, 4, 6
-            t_recv_w_0 = dist.irecv(t_buffer_w_0, group_src=0, group=model_group)
-            t_send_w_0 = dist.isend(input, group_dst=0, group=model_group)
-            t_send_w_4 = dist.isend(input, group_dst=4, group=model_group)
-            t_send_w_6 = dist.isend(input, group_dst=6, group=model_group)
-            t_recv_w_4 = dist.irecv(t_buffer_w_4, group_src=4, group=model_group)
-            t_recv_w_6 = dist.irecv(t_buffer_w_6, group_src=6, group=model_group)
+            t_recv_w_0 = irecv(t_buffer_w_0, group_src=0, group=model_group)
+            t_send_w_0 = isend(input, group_dst=0, group=model_group)
+            t_send_w_4 = isend(input, group_dst=4, group=model_group)
+            t_send_w_6 = isend(input, group_dst=6, group=model_group)
+            t_recv_w_4 = irecv(t_buffer_w_4, group_src=4, group=model_group)
+            t_recv_w_6 = irecv(t_buffer_w_6, group_src=6, group=model_group)
         case 3:
             t_buffer_x_0 = get_preallocated_buffer(
                 t_x_transpose_shape, t_xdtype, local_rank, device
@@ -2217,14 +2189,14 @@ def fused_xw_xtw_eightway(
             )
             # t_x0: send to 4, 5; t_x1: send to 6, 7
             # t_x: recv from 0, 2, 4, 6
-            t_recv_x_0 = dist.irecv(t_buffer_x_0, group_src=0, group=model_group)
-            t_recv_x_2 = dist.irecv(t_buffer_x_2, group_src=2, group=model_group)
-            t_send_x_4 = dist.isend(t_x0, group_dst=4, group=model_group)
-            t_send_x_5 = dist.isend(t_x0, group_dst=5, group=model_group)
-            t_send_x_6 = dist.isend(t_x1, group_dst=6, group=model_group)
-            t_send_x_7 = dist.isend(t_x1, group_dst=7, group=model_group)
-            t_recv_x_4 = dist.irecv(t_buffer_x_4, group_src=4, group=model_group)
-            t_recv_x_6 = dist.irecv(t_buffer_x_6, group_src=6, group=model_group)
+            t_recv_x_0 = irecv(t_buffer_x_0, group_src=0, group=model_group)
+            t_recv_x_2 = irecv(t_buffer_x_2, group_src=2, group=model_group)
+            t_send_x_4 = isend(t_x0, group_dst=4, group=model_group)
+            t_send_x_5 = isend(t_x0, group_dst=5, group=model_group)
+            t_send_x_6 = isend(t_x1, group_dst=6, group=model_group)
+            t_send_x_7 = isend(t_x1, group_dst=7, group=model_group)
+            t_recv_x_4 = irecv(t_buffer_x_4, group_src=4, group=model_group)
+            t_recv_x_6 = irecv(t_buffer_x_6, group_src=6, group=model_group)
 
             t_buffer_w_1 = get_preallocated_buffer(
                 input.shape, t_wdtype, local_rank, device
@@ -2236,12 +2208,12 @@ def fused_xw_xtw_eightway(
                 input.shape, t_wdtype, local_rank, device
             )
             # input: send to 1, 5, 7; recv from 1, 5, 7
-            t_recv_w_1 = dist.irecv(t_buffer_w_1, group_src=1, group=model_group)
-            t_send_w_1 = dist.isend(input, group_dst=1, group=model_group)
-            t_send_w_5 = dist.isend(input, group_dst=5, group=model_group)
-            t_send_w_7 = dist.isend(input, group_dst=7, group=model_group)
-            t_recv_w_5 = dist.irecv(t_buffer_w_5, group_src=5, group=model_group)
-            t_recv_w_7 = dist.irecv(t_buffer_w_7, group_src=7, group=model_group)
+            t_recv_w_1 = irecv(t_buffer_w_1, group_src=1, group=model_group)
+            t_send_w_1 = isend(input, group_dst=1, group=model_group)
+            t_send_w_5 = isend(input, group_dst=5, group=model_group)
+            t_send_w_7 = isend(input, group_dst=7, group=model_group)
+            t_recv_w_5 = irecv(t_buffer_w_5, group_src=5, group=model_group)
+            t_recv_w_7 = irecv(t_buffer_w_7, group_src=7, group=model_group)
         case 4:
             t_buffer_x_1 = get_preallocated_buffer(
                 t_x_transpose_shape, t_xdtype, local_rank, device
@@ -2257,14 +2229,14 @@ def fused_xw_xtw_eightway(
             )
             # t_x0: send to 0, 1; t_x1: send to 2, 3
             # t_x: recv from 1, 3, 5, 7
-            t_recv_x_1 = dist.irecv(t_buffer_x_1, group_src=1, group=model_group)
-            t_recv_x_3 = dist.irecv(t_buffer_x_3, group_src=3, group=model_group)
-            t_send_x_0 = dist.isend(t_x0, group_dst=0, group=model_group)
-            t_send_x_1 = dist.isend(t_x0, group_dst=1, group=model_group)
-            t_send_x_2 = dist.isend(t_x1, group_dst=2, group=model_group)
-            t_send_x_3 = dist.isend(t_x1, group_dst=3, group=model_group)
-            t_recv_x_5 = dist.irecv(t_buffer_x_5, group_src=5, group=model_group)
-            t_recv_x_7 = dist.irecv(t_buffer_x_7, group_src=7, group=model_group)
+            t_recv_x_1 = irecv(t_buffer_x_1, group_src=1, group=model_group)
+            t_recv_x_3 = irecv(t_buffer_x_3, group_src=3, group=model_group)
+            t_send_x_0 = isend(t_x0, group_dst=0, group=model_group)
+            t_send_x_1 = isend(t_x0, group_dst=1, group=model_group)
+            t_send_x_2 = isend(t_x1, group_dst=2, group=model_group)
+            t_send_x_3 = isend(t_x1, group_dst=3, group=model_group)
+            t_recv_x_5 = irecv(t_buffer_x_5, group_src=5, group=model_group)
+            t_recv_x_7 = irecv(t_buffer_x_7, group_src=7, group=model_group)
 
             t_buffer_w_0 = get_preallocated_buffer(
                 input.shape, t_wdtype, local_rank, device
@@ -2276,12 +2248,12 @@ def fused_xw_xtw_eightway(
                 input.shape, t_wdtype, local_rank, device
             )
             # input: send to 0, 2, 6; recv from 0, 2, 6
-            t_recv_w_0 = dist.irecv(t_buffer_w_0, group_src=0, group=model_group)
-            t_recv_w_2 = dist.irecv(t_buffer_w_2, group_src=2, group=model_group)
-            t_send_w_0 = dist.isend(input, group_dst=0, group=model_group)
-            t_send_w_2 = dist.isend(input, group_dst=2, group=model_group)
-            t_send_w_6 = dist.isend(input, group_dst=6, group=model_group)
-            t_recv_w_6 = dist.irecv(t_buffer_w_6, group_src=6, group=model_group)
+            t_recv_w_0 = irecv(t_buffer_w_0, group_src=0, group=model_group)
+            t_recv_w_2 = irecv(t_buffer_w_2, group_src=2, group=model_group)
+            t_send_w_0 = isend(input, group_dst=0, group=model_group)
+            t_send_w_2 = isend(input, group_dst=2, group=model_group)
+            t_send_w_6 = isend(input, group_dst=6, group=model_group)
+            t_recv_w_6 = irecv(t_buffer_w_6, group_src=6, group=model_group)
         case 5:
             t_buffer_x_1 = get_preallocated_buffer(
                 t_x_transpose_shape, t_xdtype, local_rank, device
@@ -2294,12 +2266,12 @@ def fused_xw_xtw_eightway(
             )
             # t_x0: send to 4; t_x1: send to 6, 7
             # t_x: recv from 1, 3, 7
-            t_recv_x_1 = dist.irecv(t_buffer_x_1, group_src=1, group=model_group)
-            t_recv_x_3 = dist.irecv(t_buffer_x_3, group_src=3, group=model_group)
-            t_send_x_4 = dist.isend(t_x0, group_dst=4, group=model_group)
-            t_send_x_6 = dist.isend(t_x1, group_dst=6, group=model_group)
-            t_send_x_7 = dist.isend(t_x1, group_dst=7, group=model_group)
-            t_recv_x_7 = dist.irecv(t_buffer_x_7, group_src=7, group=model_group)
+            t_recv_x_1 = irecv(t_buffer_x_1, group_src=1, group=model_group)
+            t_recv_x_3 = irecv(t_buffer_x_3, group_src=3, group=model_group)
+            t_send_x_4 = isend(t_x0, group_dst=4, group=model_group)
+            t_send_x_6 = isend(t_x1, group_dst=6, group=model_group)
+            t_send_x_7 = isend(t_x1, group_dst=7, group=model_group)
+            t_recv_x_7 = irecv(t_buffer_x_7, group_src=7, group=model_group)
             t_buffer_w_1 = get_preallocated_buffer(
                 input.shape, t_wdtype, local_rank, device
             )
@@ -2310,12 +2282,12 @@ def fused_xw_xtw_eightway(
                 input.shape, t_wdtype, local_rank, device
             )
             # input: send to 1, 3, 7; recv from 1, 3, 7
-            t_recv_w_1 = dist.irecv(t_buffer_w_1, group_src=1, group=model_group)
-            t_recv_w_3 = dist.irecv(t_buffer_w_3, group_src=3, group=model_group)
-            t_send_w_1 = dist.isend(input, group_dst=1, group=model_group)
-            t_send_w_3 = dist.isend(input, group_dst=3, group=model_group)
-            t_send_w_7 = dist.isend(input, group_dst=7, group=model_group)
-            t_recv_w_7 = dist.irecv(t_buffer_w_7, group_src=7, group=model_group)
+            t_recv_w_1 = irecv(t_buffer_w_1, group_src=1, group=model_group)
+            t_recv_w_3 = irecv(t_buffer_w_3, group_src=3, group=model_group)
+            t_send_w_1 = isend(input, group_dst=1, group=model_group)
+            t_send_w_3 = isend(input, group_dst=3, group=model_group)
+            t_send_w_7 = isend(input, group_dst=7, group=model_group)
+            t_recv_w_7 = irecv(t_buffer_w_7, group_src=7, group=model_group)
         case 6:
             t_buffer_x_1 = get_preallocated_buffer(
                 t_x_transpose_shape, t_xdtype, local_rank, device
@@ -2331,14 +2303,14 @@ def fused_xw_xtw_eightway(
             )
             # t_x0: send to 0, 1; t_x1: send to 2, 3
             # t_x: recv from 1, 3, 5, 7
-            t_recv_x_1 = dist.irecv(t_buffer_x_1, group_src=1, group=model_group)
-            t_recv_x_3 = dist.irecv(t_buffer_x_3, group_src=3, group=model_group)
-            t_recv_x_5 = dist.irecv(t_buffer_x_5, group_src=5, group=model_group)
-            t_send_x_0 = dist.isend(t_x0, group_dst=0, group=model_group)
-            t_send_x_1 = dist.isend(t_x0, group_dst=1, group=model_group)
-            t_send_x_2 = dist.isend(t_x1, group_dst=2, group=model_group)
-            t_send_x_3 = dist.isend(t_x1, group_dst=3, group=model_group)
-            t_recv_x_7 = dist.irecv(t_buffer_x_7, group_src=7, group=model_group)
+            t_recv_x_1 = irecv(t_buffer_x_1, group_src=1, group=model_group)
+            t_recv_x_3 = irecv(t_buffer_x_3, group_src=3, group=model_group)
+            t_recv_x_5 = irecv(t_buffer_x_5, group_src=5, group=model_group)
+            t_send_x_0 = isend(t_x0, group_dst=0, group=model_group)
+            t_send_x_1 = isend(t_x0, group_dst=1, group=model_group)
+            t_send_x_2 = isend(t_x1, group_dst=2, group=model_group)
+            t_send_x_3 = isend(t_x1, group_dst=3, group=model_group)
+            t_recv_x_7 = irecv(t_buffer_x_7, group_src=7, group=model_group)
             t_buffer_w_0 = get_preallocated_buffer(
                 input.shape, t_wdtype, local_rank, device
             )
@@ -2349,12 +2321,12 @@ def fused_xw_xtw_eightway(
                 input.shape, t_wdtype, local_rank, device
             )
             # input: send to 0, 2, 4; recv from 0, 2, 4
-            t_recv_w_0 = dist.irecv(t_buffer_w_0, group_src=0, group=model_group)
-            t_recv_w_2 = dist.irecv(t_buffer_w_2, group_src=2, group=model_group)
-            t_recv_w_4 = dist.irecv(t_buffer_w_4, group_src=4, group=model_group)
-            t_send_w_0 = dist.isend(input, group_dst=0, group=model_group)
-            t_send_w_2 = dist.isend(input, group_dst=2, group=model_group)
-            t_send_w_4 = dist.isend(input, group_dst=4, group=model_group)
+            t_recv_w_0 = irecv(t_buffer_w_0, group_src=0, group=model_group)
+            t_recv_w_2 = irecv(t_buffer_w_2, group_src=2, group=model_group)
+            t_recv_w_4 = irecv(t_buffer_w_4, group_src=4, group=model_group)
+            t_send_w_0 = isend(input, group_dst=0, group=model_group)
+            t_send_w_2 = isend(input, group_dst=2, group=model_group)
+            t_send_w_4 = isend(input, group_dst=4, group=model_group)
         case 7:
             t_buffer_x_1 = get_preallocated_buffer(
                 t_x_transpose_shape, t_xdtype, local_rank, device
@@ -2367,12 +2339,12 @@ def fused_xw_xtw_eightway(
             )
             # t_x0: send to 4, 5; t_x1: send to 6
             # t_x: recv from 1, 3, 5
-            t_recv_x_1 = dist.irecv(t_buffer_x_1, group_src=1, group=model_group)
-            t_recv_x_3 = dist.irecv(t_buffer_x_3, group_src=3, group=model_group)
-            t_recv_x_5 = dist.irecv(t_buffer_x_5, group_src=5, group=model_group)
-            t_send_x_4 = dist.isend(t_x0, group_dst=4, group=model_group)
-            t_send_x_5 = dist.isend(t_x0, group_dst=5, group=model_group)
-            t_send_x_6 = dist.isend(t_x1, group_dst=6, group=model_group)
+            t_recv_x_1 = irecv(t_buffer_x_1, group_src=1, group=model_group)
+            t_recv_x_3 = irecv(t_buffer_x_3, group_src=3, group=model_group)
+            t_recv_x_5 = irecv(t_buffer_x_5, group_src=5, group=model_group)
+            t_send_x_4 = isend(t_x0, group_dst=4, group=model_group)
+            t_send_x_5 = isend(t_x0, group_dst=5, group=model_group)
+            t_send_x_6 = isend(t_x1, group_dst=6, group=model_group)
             t_buffer_w_1 = get_preallocated_buffer(
                 input.shape, t_wdtype, local_rank, device
             )
@@ -2383,12 +2355,12 @@ def fused_xw_xtw_eightway(
                 input.shape, t_wdtype, local_rank, device
             )
             # input: send to 1, 3, 5; recv from 1, 3, 5
-            t_recv_w_1 = dist.irecv(t_buffer_w_1, group_src=1, group=model_group)
-            t_recv_w_3 = dist.irecv(t_buffer_w_3, group_src=3, group=model_group)
-            t_recv_w_5 = dist.irecv(t_buffer_w_5, group_src=5, group=model_group)
-            t_send_w_1 = dist.isend(input, group_dst=1, group=model_group)
-            t_send_w_3 = dist.isend(input, group_dst=3, group=model_group)
-            t_send_w_5 = dist.isend(input, group_dst=5, group=model_group)
+            t_recv_w_1 = irecv(t_buffer_w_1, group_src=1, group=model_group)
+            t_recv_w_3 = irecv(t_buffer_w_3, group_src=3, group=model_group)
+            t_recv_w_5 = irecv(t_buffer_w_5, group_src=5, group=model_group)
+            t_send_w_1 = isend(input, group_dst=1, group=model_group)
+            t_send_w_3 = isend(input, group_dst=3, group=model_group)
+            t_send_w_5 = isend(input, group_dst=5, group=model_group)
 
     if dist.get_backend() == "gloo":
         dist.barrier(group=model_group)

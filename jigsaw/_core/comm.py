@@ -1,12 +1,14 @@
 """Communication primitives."""
 
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from enum import StrEnum
-from functools import cache
+from functools import cache, partial
 from typing import Any
 
 import torch
 import torch.distributed as dist
+
+from .mpi import MPI4DL_TRANSPORT, MPI_TRANSPORT, MPIWork, Transport, require
 
 # --- Backend checks ---------------------------------------------------------------
 
@@ -87,6 +89,11 @@ class CommOp(StrEnum):
       tensors take ``BATCH_ISEND_IRECV``.
     - ``BATCH_ISEND_IRECV``: one ``dist.batch_isend_irecv`` per exchange, which
       NCCL coalesces into a single launch.
+    - ``MPI``: ``Isend`` and ``Irecv`` of mpi4py. CUDA tensors need a CUDA-aware MPI.
+    - ``MPI4DL``: ``isend`` and ``irecv`` of mpi4dl, which packs strided tensors.
+
+    Only the linear and roll layers take ``MPI`` and ``MPI4DL``. These need the MPI
+    ranks to equal the global ranks of ``torch.distributed``, and messages below 2 GiB.
 
     Strings take the value in any case (``"all_to_all"``).
     """
@@ -95,9 +102,20 @@ class CommOp(StrEnum):
     ALL_TO_ALL = "all_to_all"
     ISEND = "isend"
     BATCH_ISEND_IRECV = "batch_isend_irecv"
+    MPI = "mpi"
+    MPI4DL = "mpi4dl"
 
 
-def resolve_comm_op(comm: CommOp | str, device: torch.device) -> CommOp:
+#: Transports that communicate through MPI instead of ``torch.distributed``.
+MPI_TRANSPORTS: dict[CommOp, Transport] = {
+    CommOp.MPI: MPI_TRANSPORT,
+    CommOp.MPI4DL: MPI4DL_TRANSPORT,
+}
+
+
+def resolve_comm_op(
+    comm: CommOp | str, device: torch.device, *, allow_mpi: bool = False
+) -> CommOp:
     """Resolve ``comm`` to a concrete :class:`CommOp` for ``device``.
 
     Parameters
@@ -106,17 +124,22 @@ def resolve_comm_op(comm: CommOp | str, device: torch.device) -> CommOp:
         Requested transport; ``AUTO`` picks by device.
     device : torch.device
         Device of the module.
+    allow_mpi : bool
+        Whether the layer implements ``MPI`` and ``MPI4DL``.
 
     Returns
     -------
     CommOp
-        ``ALL_TO_ALL``, ``ISEND`` or ``BATCH_ISEND_IRECV``.
+        Any member but ``AUTO``.
 
     Raises
     ------
     ValueError
-        If ``comm`` is unknown, ``device`` is neither CUDA nor CPU, or
-        ``ALL_TO_ALL`` is requested off CUDA.
+        If ``comm`` is unknown, ``device`` is neither CUDA nor CPU,
+        ``ALL_TO_ALL`` is requested off CUDA, or an MPI transport is requested
+        without ``allow_mpi``.
+    ImportError
+        If the package of the requested MPI transport is missing.
     """
     if device.type not in ("cuda", "cpu"):
         raise ValueError(f"Unsupported device {device.type}")
@@ -134,6 +157,14 @@ def resolve_comm_op(comm: CommOp | str, device: torch.device) -> CommOp:
             f"comm='all_to_all' needs CUDA (NCCL), got device {device.type!r}; "
             "use 'isend' or 'batch_isend_irecv'"
         )
+    if comm in MPI_TRANSPORTS:
+        if not allow_mpi:
+            raise ValueError(
+                f"comm={comm.value!r} is only supported by the linear and roll layers"
+            )
+        require("mpi4py.MPI")
+        if comm is CommOp.MPI4DL:
+            require("mpi4dl")
     return comm
 
 
@@ -153,8 +184,8 @@ def select_comm_1d(comm: CommOp) -> Comm1dFn:
     Returns
     -------
     Comm1dFn
-        :func:`comm_1d_alltoall`, :func:`comm_1d_isend` or
-        :func:`comm_1d_batch_isend_irecv`.
+        :func:`comm_1d_alltoall`, :func:`comm_1d_isend`,
+        :func:`comm_1d_batch_isend_irecv`, ``comm_1d_mpi`` or ``comm_1d_mpi4dl``.
     """
     return _COMM_1D_FNS[comm]
 
@@ -211,7 +242,7 @@ def _peers(
 class _BatchWork:
     """Wait handle over the works of one send/receive pair."""
 
-    def __init__(self, works: list[dist.Work]) -> None:
+    def __init__(self, works: Sequence[dist.Work | MPIWork]) -> None:
         self._works = works
 
     def wait(self, *args: Any, **kwargs: Any) -> bool:
@@ -226,7 +257,7 @@ class _BatchWork:
 
 
 def _finish(
-    buffer: torch.Tensor, works: list[dist.Work], async_op: bool
+    buffer: torch.Tensor, works: Sequence[dist.Work | MPIWork], async_op: bool
 ) -> tuple[torch.Tensor, dist.Work | None]:
     """Wrap the p2p ``works`` in one handle, or wait on them if not ``async_op``."""
     handle = _BatchWork(works)
@@ -417,10 +448,41 @@ def comm_1d_batch_isend_irecv(
     return _finish(buffer, dist.batch_isend_irecv([send_op, recv_op]), async_op)
 
 
+# Dynamo would trace into the cached creation of the communicator and repeat it.
+@torch.compiler.disable
+def _comm_1d_transport(
+    transport: Transport,
+    data: torch.Tensor,
+    buffer: torch.Tensor,
+    direction: int | None = None,
+    send_recv_ranks: list[int] | None = None,
+    group: dist.ProcessGroup | None = None,
+    async_op: bool = True,
+    group_size: int | None = None,
+    *args: Any,
+    **kwargs: Any,
+) -> tuple[torch.Tensor, dist.Work | None]:
+    """Send data to a neighbor process through ``transport``.
+
+    See :func:`comm_1d_isend` for the other parameters.
+    """
+    group, send_to, recv_from = _peers(group, direction, send_recv_ranks, group_size)
+    send = transport.isend(data, group_dst=send_to, group=group)
+    recv = transport.irecv(buffer, group_src=recv_from, group=group)
+    # The send is waited on first: mpi4dl unpacks while waiting on the receive, and
+    # ``buffer`` may be the memory ``data`` is still sent from.
+    return _finish(buffer, [w for w in (send, recv) if w is not None], async_op)
+
+
+comm_1d_mpi: Comm1dFn = partial(_comm_1d_transport, MPI_TRANSPORT)
+comm_1d_mpi4dl: Comm1dFn = partial(_comm_1d_transport, MPI4DL_TRANSPORT)
+
 _COMM_1D_FNS: dict[CommOp, Comm1dFn] = {
     CommOp.ALL_TO_ALL: comm_1d_alltoall,
     CommOp.ISEND: comm_1d_isend,
     CommOp.BATCH_ISEND_IRECV: comm_1d_batch_isend_irecv,
+    CommOp.MPI: comm_1d_mpi,
+    CommOp.MPI4DL: comm_1d_mpi4dl,
 }
 
 

@@ -7,13 +7,15 @@ on NCCL). The p2p and broadcast helpers run for real on two ranks, on the sessio
 device.
 """
 
+import sys
 from types import SimpleNamespace
 
 import pytest
 import torch
 import torch.distributed as dist
 
-from jigsaw._core import comm
+from jigsaw._core import comm, mpi
+from tests.mpi_transport import require_transport
 from tests.parity import all_ranks_ok
 
 
@@ -105,6 +107,7 @@ class TestOneDAllToAll:
 
 
 P2P_1D_FNS = [comm.comm_1d_isend, comm.comm_1d_batch_isend_irecv]
+P2P_OPS = ["isend", "batch_isend_irecv", "mpi", "mpi4dl"]
 
 
 @pytest.mark.parametrize("fn", P2P_1D_FNS)
@@ -141,12 +144,34 @@ class TestResolveCommOp:
         with pytest.raises(ValueError, match="Unsupported device meta"):
             comm.resolve_comm_op("auto", torch.device("meta"))
 
+    @pytest.mark.parametrize("value", ["mpi", "MPI4DL", comm.CommOp.MPI])
+    def test_mpi_transports_need_opt_in(self, value):
+        with pytest.raises(ValueError, match="only supported by the linear and roll"):
+            comm.resolve_comm_op(value, self.cpu)
+
+    @pytest.mark.parametrize("dev", [cpu, cuda], ids=["cpu", "cuda"])
+    @pytest.mark.parametrize("value", ["mpi", "mpi4dl"])
+    def test_mpi_transports_resolve_to_themselves(self, value, dev):
+        pytest.importorskip("mpi4dl")
+        assert comm.resolve_comm_op(value, dev, allow_mpi=True) == value
+
+    @pytest.mark.parametrize(
+        "value, module, package",
+        [("mpi", "mpi4py.MPI", "mpi4py"), ("mpi4dl", "mpi4dl", "mpi4dl")],
+    )
+    def test_missing_package_is_named(self, monkeypatch, value, module, package):
+        monkeypatch.setitem(sys.modules, module, None)
+        with pytest.raises(ImportError, match=f"optional package '{package}'"):
+            comm.resolve_comm_op(value, self.cpu, allow_mpi=True)
+
     @pytest.mark.parametrize(
         "op, fn",
         [
             (comm.CommOp.ALL_TO_ALL, comm.comm_1d_alltoall),
             (comm.CommOp.ISEND, comm.comm_1d_isend),
             (comm.CommOp.BATCH_ISEND_IRECV, comm.comm_1d_batch_isend_irecv),
+            (comm.CommOp.MPI, comm.comm_1d_mpi),
+            (comm.CommOp.MPI4DL, comm.comm_1d_mpi4dl),
         ],
     )
     def test_select_comm_1d(self, op, fn):
@@ -184,7 +209,12 @@ class TestTwoRanks:
     def group(self):
         return dist.group.WORLD
 
-    @pytest.mark.parametrize("fn", P2P_1D_FNS)
+    @pytest.fixture
+    def fn(self, request, device):
+        require_transport(request.param, device)
+        return comm.select_comm_1d(comm.CommOp(request.param))
+
+    @pytest.mark.parametrize("fn", P2P_OPS, indirect=True)
     @pytest.mark.parametrize("async_op", [True, False])
     @pytest.mark.parametrize("direction", [1, -1])
     def test_1d_p2p_ring_shift(self, device, group, fn, async_op, direction):
@@ -202,7 +232,7 @@ class TestTwoRanks:
             buffer.cpu(), torch.full((2,), float((rank - direction) % 2))
         )
 
-    @pytest.mark.parametrize("fn", P2P_1D_FNS)
+    @pytest.mark.parametrize("fn", P2P_OPS, indirect=True)
     @pytest.mark.parametrize("async_op", [True, False])
     def test_1d_p2p_sends_a_strided_view(self, device, group, fn, async_op):
         rank = dist.get_rank()
@@ -215,7 +245,7 @@ class TestTwoRanks:
         expected = torch.tensor([1.0, 4.0]) + 10 * (1 - rank)
         assert torch.equal(buffer.cpu(), expected)
 
-    @pytest.mark.parametrize("fn", P2P_1D_FNS)
+    @pytest.mark.parametrize("fn", P2P_OPS, indirect=True)
     def test_1d_p2p_explicit_ranks(self, device, group, fn):
         rank = dist.get_rank()
         buffer = torch.zeros(1, device=device)
@@ -228,6 +258,15 @@ class TestTwoRanks:
         )
         assert buffer.item() == float(1 - rank)
 
+    @pytest.mark.parametrize("fn", P2P_OPS, indirect=True)
+    def test_1d_p2p_sends_a_column_major_view(self, device, group, fn):
+        rank = dist.get_rank()
+        data = torch.arange(6.0, device=device).reshape(2, 3).add(10 * rank).mT
+        buffer = torch.zeros(3, 2, device=device)
+        fn(data, buffer, direction=1, group=group, async_op=False)
+        expected = torch.arange(6.0).reshape(2, 3).mT + 10 * (1 - rank)
+        assert all_ranks_ok(torch.equal(buffer.cpu(), expected), device, group)
+
     @pytest.mark.parametrize("src", [0, 1])
     @pytest.mark.parametrize("async_op", [True, False])
     def test_broadcast(self, device, group, src, async_op):
@@ -238,6 +277,36 @@ class TestTwoRanks:
             handle.wait()
         assert out is data
         assert torch.equal(data.cpu(), torch.full((4,), 5.0))
+
+
+@pytest.mark.dist(4)
+class TestMPIComm:
+    def test_ranks_follow_the_group(self, device):
+        ranks = [3, 1, 2]
+        group = dist.new_group(ranks)
+        if dist.get_rank() not in ranks:
+            return
+        mpi_comm = mpi.get_mpi_comm(group)
+        ok = (mpi_comm.rank, mpi_comm.size) == (group.rank(), 3)
+        ok = ok and mpi.get_mpi_comm(group) is mpi_comm
+        assert all_ranks_ok(ok, device, group)
+
+    def test_other_global_ranks_are_rejected(self, monkeypatch):
+        rank = dist.get_rank()
+        monkeypatch.setattr(dist, "get_rank", lambda: (rank + 1) % 4)
+        with pytest.raises(RuntimeError, match="does not match torch.distributed"):
+            mpi._create_mpi_comm.__wrapped__((0, 1, 2, 3))
+
+
+@pytest.mark.dist(2)
+@pytest.mark.parametrize("op", ["mpi", "mpi4dl"])
+def test_mpi_receive_rejects_a_layout_it_would_corrupt(device, op):
+    require_transport(op, device)
+    transport = comm.MPI_TRANSPORTS[comm.CommOp(op)]
+    with pytest.raises(ValueError, match=f"comm='{op}'"):
+        transport.irecv(
+            torch.zeros(2, 3, device=device).mT, group_src=0, group=dist.group.WORLD
+        )
 
 
 @pytest.fixture(scope="module")

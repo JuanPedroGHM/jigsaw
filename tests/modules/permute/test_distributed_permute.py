@@ -280,6 +280,22 @@ class TestDistributedPermuteTrailingTwoWay:
     def test_identity(self, device: torch.device, process_mesh_dict_1x2: dict) -> None:
         _check_permute(process_mesh_dict_1x2, device, (4, 6), (0, 1), 0, 1)
 
+    @pytest.mark.parametrize("comm", ["mpi", "mpi4dl"])
+    def test_mpi_transports_are_rejected(
+        self, device: torch.device, process_mesh_dict_1x2: dict, comm: str
+    ) -> None:
+        with pytest.raises(ValueError, match="only supported by the linear and roll"):
+            distributed_permute(
+                torch.zeros(2, 4, 4, device=device),
+                dims=(0, 2, 1),
+                row_dim=1,
+                col_dim=2,
+                local_rank=process_mesh_dict_1x2["model"].rank(),
+                device=device,
+                mesh=process_mesh_dict_1x2,
+                comm=comm,
+            )
+
     def test_swap_with_batch_reorder(
         self, device: torch.device, process_mesh_dict_1x2: dict
     ) -> None:

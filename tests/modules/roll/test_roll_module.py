@@ -39,9 +39,13 @@ class TestConfig:
             ("isend", comm.comm_1d_isend),
             ("BATCH_ISEND_IRECV", comm.comm_1d_batch_isend_irecv),
             (comm.CommOp.ALL_TO_ALL, comm.comm_1d_alltoall),
+            ("mpi", comm.comm_1d_mpi),
+            ("mpi4dl", comm.comm_1d_mpi4dl),
         ],
     )
     def test_explicit_comm_is_used(self, op, fn):
+        if op == "mpi4dl":
+            pytest.importorskip("mpi4dl")
         cfg = RollConfig(torch.device("cuda"), comm=op)
         assert cfg.comm_halo_1d_fn is fn
 
@@ -123,6 +127,24 @@ class TestValidation:
 
 
 class TestExchangeHalo:
+    @pytest.mark.parametrize("dim, in_place", [(0, False), (1, True)])
+    def test_mpi4dl_gets_the_strided_halo_itself(self, monkeypatch, dim, in_place):
+        """A contiguous halo needs a receive buffer: mpi4dl would not pack it."""
+        x = torch.arange(12.0).reshape(3, 4)
+        pointers = []
+
+        def fake_comm(data, buffer, offset, **kwargs):
+            pointers.extend([data.data_ptr(), buffer.data_ptr()])
+            buffer.fill_(-1.0)
+            return buffer, None
+
+        monkeypatch.setattr(dist_roll, "comm_1d_mpi4dl", fake_comm)
+        dist_roll.exchange_halo_1d(x, dim, 1, None, fake_comm)
+        sent, received = pointers
+        assert sent == x.data_ptr()
+        assert (received == sent) == in_place
+        assert torch.all(x.select(dim, 0) == -1.0)
+
     def test_zero_window_is_a_noop(self):
         x = torch.randn(4, 3)
 

@@ -3,7 +3,8 @@ import torch
 
 from jigsaw.gather import gather_1d_results
 from jigsaw.modules import roll
-from tests.parity import assert_close
+from tests.mpi_transport import MPI_COMMS, require_transport
+from tests.parity import ShardSpec, assert_close, split_tensor
 
 pytestmark = [pytest.mark.dist_required]
 
@@ -119,3 +120,67 @@ class TestDistributedRoll:
             device,
             process_mesh_dict_4x2["model"],
         )
+
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+    @pytest.mark.parametrize("batch", [1, 2], ids=["contiguous", "strided"])
+    @pytest.mark.parametrize(
+        "comm", ["all_to_all", "isend", "batch_isend_irecv", *MPI_COMMS]
+    )
+    @pytest.mark.parametrize(
+        "mesh_name, distributed",
+        [
+            pytest.param(
+                "process_mesh_dict_1x2", {2: "col"}, marks=pytest.mark.dist(2)
+            ),
+            pytest.param(
+                "process_mesh_dict_2x2",
+                {1: "row", 2: "col"},
+                marks=pytest.mark.dist(4),
+            ),
+            pytest.param(
+                "process_mesh_dict_4x2",
+                {1: "row", 2: "col"},
+                marks=pytest.mark.dist(8),
+            ),
+        ],
+    )
+    def test_every_comm_matches_torch(
+        self,
+        device: torch.device,
+        request: pytest.FixtureRequest,
+        mesh_name: str,
+        distributed: dict[int, str],
+        comm: str,
+        batch: int,
+        dtype: torch.dtype,
+    ) -> None:
+        """Forward and backward; a batch of 1 makes the halo along dim 1 contiguous."""
+        require_transport(comm, device)
+        mesh = request.getfixturevalue(mesh_name)
+        spec = ShardSpec(row=1, col=2)
+        shifts, dims = (2, -3), (1, 2)
+        # Own generator: every rank draws the same global tensors.
+        gen = torch.Generator(device=device).manual_seed(0)
+        x, g = torch.randn(
+            2, batch, 8, 8, 3, device=device, dtype=dtype, generator=gen
+        ).unbind()
+        layer = roll.DistributedRoll(
+            shifts=shifts,
+            dims=dims,
+            distributed_dims=tuple(distributed),
+            spatial_groups=tuple(mesh[axis] for axis in distributed.values()),
+            device=device,
+            dtype=dtype,
+            config=roll.RollConfig(device, comm=comm),
+        )
+        x_local = split_tensor(x, spec, mesh).requires_grad_()
+        y_local = layer(x_local)
+        y_local.backward(split_tensor(g, spec, mesh))
+
+        y, x_grad = torch.roll(x, shifts, dims), torch.roll(g, (-2, 3), dims)
+        for name, got, expected in [
+            ("output", y_local.detach(), y),
+            ("input grad", x_local.grad, x_grad),
+        ]:
+            expected = split_tensor(expected, spec, mesh)
+            assert_close(name, got, expected, 0.0, 0.0, device, mesh["model"])
