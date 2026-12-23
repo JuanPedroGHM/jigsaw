@@ -187,8 +187,6 @@ class _MPI4DLTransport:
     def isend(
         self, tensor: torch.Tensor, *, group_dst: int, group: dist.ProcessGroup
     ) -> MPIWork:
-        if _is_column_major(tensor):
-            tensor = tensor.contiguous()
         request = self._comm(group).isend(
             self._array(tensor), dest=group_dst, send_metadata=False
         )
@@ -197,8 +195,6 @@ class _MPI4DLTransport:
     def irecv(
         self, tensor: torch.Tensor, *, group_src: int, group: dist.ProcessGroup
     ) -> MPIWork:
-        if _is_column_major(tensor):
-            raise ValueError("comm='mpi4dl' cannot receive into a column-major tensor")
         request = self._comm(group).irecv(
             source=group_src, out=self._array(tensor), send_metadata=False
         )
@@ -227,18 +223,6 @@ class _MPI4DLTransport:
         if tensor.dtype is torch.bfloat16:
             tensor = tensor.view(torch.int16)
         return tensor.numpy()
-
-
-def _is_column_major(tensor: torch.Tensor) -> bool:
-    """Return whether ``tensor`` is contiguous in column-major order only.
-
-    mpi4dl sends such a tensor in its memory order, which a receiver with another
-    layout reads as a transposed tensor.
-    """
-    return (
-        not tensor.is_contiguous()
-        and tensor.permute(*reversed(range(tensor.ndim))).is_contiguous()
-    )
 
 
 MPI_TRANSPORT: Transport = _MPITransport()

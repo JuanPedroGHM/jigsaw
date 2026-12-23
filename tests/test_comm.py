@@ -15,7 +15,7 @@ import torch
 import torch.distributed as dist
 
 from jigsaw._core import comm, mpi
-from tests.mpi_transport import require_transport
+from tests.mpi_transport import column_major, require_transport
 from tests.parity import all_ranks_ok
 
 
@@ -299,14 +299,26 @@ class TestMPIComm:
 
 
 @pytest.mark.dist(2)
-@pytest.mark.parametrize("op", ["mpi", "mpi4dl"])
-def test_mpi_receive_rejects_a_layout_it_would_corrupt(device, op):
-    require_transport(op, device)
-    transport = comm.MPI_TRANSPORTS[comm.CommOp(op)]
-    with pytest.raises(ValueError, match=f"comm='{op}'"):
-        transport.irecv(
-            torch.zeros(2, 3, device=device).mT, group_src=0, group=dist.group.WORLD
-        )
+def test_mpi_rejects_a_strided_receive_buffer(device):
+    require_transport("mpi", device)
+    buffer = torch.zeros(2, 3, device=device).mT
+    with pytest.raises(ValueError, match="needs a contiguous receive buffer"):
+        comm.MPI_TRANSPORT.irecv(buffer, group_src=0, group=dist.group.WORLD)
+
+
+@pytest.mark.dist(2)
+@pytest.mark.parametrize("send_layout", ["row-major", "column-major"])
+def test_mpi4dl_receives_into_a_column_major_tensor(device, send_layout):
+    require_transport("mpi4dl", device)
+    rank, group = dist.get_rank(), dist.group.WORLD
+    base = torch.arange(6.0, device=device).reshape(2, 3)
+    data = base + 10 * rank
+    if send_layout == "column-major":
+        data = column_major(data)
+    buffer = column_major(torch.zeros_like(base))
+    comm.comm_1d_mpi4dl(data, buffer, direction=1, group=group, async_op=False)
+    ok = torch.equal(buffer, base + 10 * (1 - rank))
+    assert all_ranks_ok(ok, device, group)
 
 
 @pytest.fixture(scope="module")

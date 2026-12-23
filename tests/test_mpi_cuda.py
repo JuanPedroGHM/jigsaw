@@ -11,7 +11,8 @@ import torch.distributed as dist
 from jigsaw._core.comm import MPI_TRANSPORTS, CommOp, select_comm_1d
 from jigsaw.modules.linear import DistributedLinear, LinearConfig
 from jigsaw.modules.roll import DistributedRoll, RollConfig
-from tests.mpi_transport import MPI_COMMS, require_transport
+from jigsaw.modules.roll._distributed_roll import exchange_halo_1d
+from tests.mpi_transport import MPI_COMMS, column_major, require_transport
 from tests.parity import ShardSpec, all_ranks_ok, assert_close, split_tensor
 
 pytestmark = [pytest.mark.gpu_required, pytest.mark.dist_required]
@@ -90,13 +91,15 @@ def test_linear_matches_torch(gpu, stream, request, mesh_name, comm, dtype):
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
-@pytest.mark.parametrize("batch", [1, 2], ids=["contiguous", "strided"])
+@pytest.mark.parametrize("layout", ["contiguous", "strided", "column-major"])
 @pytest.mark.parametrize("comm", MPI_COMMS)
 @pytest.mark.parametrize("mesh_name", MESHES)
-def test_roll_matches_torch(gpu, stream, request, mesh_name, comm, batch, dtype):
+def test_roll_matches_torch(gpu, stream, request, mesh_name, comm, layout, dtype):
     require_transport(comm, gpu)
     mesh = request.getfixturevalue(mesh_name)
     torch.manual_seed(0)
+    # A batch of 1 makes the halo along dim 1 contiguous.
+    batch = 1 if layout == "contiguous" else 2
     x = torch.randn(batch, 8, 8, 3, device=gpu, dtype=dtype)
     g = torch.randn_like(x)
     layer = DistributedRoll(
@@ -108,8 +111,10 @@ def test_roll_matches_torch(gpu, stream, request, mesh_name, comm, batch, dtype)
         dtype=dtype,
         config=RollConfig(gpu, comm=comm),
     )
-    x_local = split_tensor(x, SPEC, mesh).requires_grad_()
-    g_local = split_tensor(g, SPEC, mesh)
+    x_local, g_local = split_tensor(x, SPEC, mesh), split_tensor(g, SPEC, mesh)
+    if layout == "column-major":
+        x_local, g_local = column_major(x_local), column_major(g_local)
+    x_local.requires_grad_()
     torch.cuda.synchronize(gpu)
     with torch.cuda.stream(stream):
         y_local = layer(x_local)
@@ -148,6 +153,27 @@ def test_exchange_waits_for_queued_work(gpu, stream, comm, strided):
         got = buffer.clone()
     torch.cuda.synchronize(gpu)
     assert all_ranks_ok(bool((got == 2 - rank).all()), CPU, group)
+
+
+@pytest.mark.dist
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("window", [2, -2], ids=["forward", "backward"])
+@pytest.mark.parametrize("comm", MPI_COMMS)
+def test_column_major_halo_is_exchanged(gpu, stream, comm, window, dtype):
+    """``torch.roll`` returns row-major tensors, so call the exchange itself."""
+    require_transport(comm, gpu)
+    rank, group = dist.get_rank(), dist.group.WORLD
+    base = torch.arange(60, device=gpu).reshape(3, 4, 5)
+    x = column_major((base + 10 * rank).to(dtype))
+    halo = (..., slice(0, 2) if window > 0 else slice(-2, None))
+    expected = x.clone()
+    source = (rank - 1 if window > 0 else rank + 1) % group.size()
+    expected[halo] = (base + 10 * source).to(dtype)[halo]
+    torch.cuda.synchronize(gpu)
+    with torch.cuda.stream(stream):
+        got = exchange_halo_1d(x, 2, window, group, select_comm_1d(CommOp(comm)))
+    torch.cuda.synchronize(gpu)
+    assert all_ranks_ok(torch.equal(got, expected), CPU, group)
 
 
 def test_every_mpi_transport_is_covered():

@@ -1,4 +1,4 @@
-"""Skip conditions of the optional MPI transports."""
+"""Helpers for the tests of the optional MPI transports."""
 
 import ctypes
 
@@ -7,6 +7,12 @@ import torch
 from mpi4py import MPI
 
 MPI_COMMS = ["mpi", "mpi4dl"]
+
+
+def column_major(x: torch.Tensor) -> torch.Tensor:
+    """Return ``x`` laid out contiguously in column-major order."""
+    order = tuple(reversed(range(x.ndim)))
+    return x.permute(order).contiguous().permute(order)
 
 
 def require_transport(comm: str, device: torch.device) -> None:
